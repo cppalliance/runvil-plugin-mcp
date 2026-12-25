@@ -1,0 +1,263 @@
+"""Run against local debug builds. No external service or model inference required."""
+
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+
+def reply(request, transport):
+    if "id" not in request:
+        return None
+    method = request["method"]
+    if method == "initialize":
+        result = {
+            "protocolVersion": request["params"]["protocolVersion"],
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": transport, "version": "1"},
+        }
+    elif method == "tools/list":
+        result = {"tools": [{
+            "name": "greet",
+            "description": "Greet",
+            "inputSchema": {"type": "object", "properties": {}},
+        }, {
+            "name": "other",
+            "description": "A second tool",
+            "inputSchema": {"type": "object", "properties": {}},
+        }]}
+    elif method == "tools/call":
+        assert request["params"]["name"] in ("greet", "other")
+        result = {"content": [{"type": "text", "text": f"hello from {transport}"}]}
+    else:
+        result = {}
+    return {"jsonrpc": "2.0", "id": request["id"], "result": result}
+
+
+def serve_stdio():
+    assert "OPENAI_API_KEY" not in os.environ
+    assert os.environ["TOKEN"] == "only-the-child"
+    with open("starts.txt", "a", encoding="ascii") as log:
+        log.write("start\n")
+    for line in sys.stdin:
+        response = reply(json.loads(line), "stdio")
+        if response:
+            print(json.dumps(response), flush=True)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.send_error(405)
+
+    def model_reply(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.rounds.append(body)
+        if len(self.server.rounds) == 1:
+            output = {
+                "type": "function_call", "id": "f1", "call_id": "one",
+                "name": "mcp_remote__greet", "arguments": "{}",
+            }
+        elif len(self.server.rounds) == 2:
+            output = {
+                "type": "function_call", "id": "f2", "call_id": "two",
+                "name": "GetDynamicTools", "arguments": '{"toolName":"mcp_demo__other"}',
+            }
+        elif len(self.server.rounds) == 3:
+            output = {
+                "type": "function_call", "id": "f3", "call_id": "three",
+                "name": "CallDynamicTool", "arguments": '{"toolName":"mcp_demo__other","arguments":{}}',
+            }
+        else:
+            output = {
+                "type": "message", "role": "assistant", "id": "answer",
+                "content": [{"type": "output_text", "text": "finished"}],
+            }
+        response = {"type": "response.completed", "response": {
+            "status": "completed", "error": None, "output": [output],
+        }}
+        data = f"data: {json.dumps(response)}\n\n".encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        if self.path == "/v1/responses":
+            return self.model_reply()
+        if self.headers.get("Authorization") != "Bearer server-secret":
+            self.send_error(403)
+            return
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.methods.append(request["method"])
+        response = reply(request, "http")
+        data = json.dumps(response).encode() if response else b""
+        self.send_response(200 if response else 202)
+        if response:
+            self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+@contextmanager
+def http_server():
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.methods = []
+        server.rounds = []
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+ROOT = Path(__file__).resolve().parents[2]
+AGENT = ROOT / "runvil-agent/target/debug" / ("runvil.exe" if os.name == "nt" else "runvil")
+LIB = ROOT / "runvil-plugin-mcp/target/debug" / {
+    "win32": "plugin_mcp_client.dll",
+    "darwin": "libplugin_mcp_client.dylib",
+}.get(sys.platform, "libplugin_mcp_client.so")
+
+PROMPT = """---
+runvil: 0
+name: client
+description: Exercise both transports
+uses: [mcp]
+---
+
+## Run
+
+```lua
+tools.offer_dynamic("mcp")
+mcp:offer("demo", "greet")
+mcp:offer("remote")
+return tools.call("mcp/demo__greet", {}) .. tools.call("mcp/remote__greet", {})
+```
+"""
+
+
+class Transports(unittest.TestCase):
+    def invoke(self, *args, success=True):
+        result = subprocess.run(
+            [AGENT, *args, "--no-keyring", "--no-user-plugins", "--no-system-plugins"],
+            cwd=self.root, env=self.env, capture_output=True, text=True, timeout=35,
+        )
+        output = result.stdout + result.stderr
+        self.assertNotIn("server-secret", output)
+        self.assertNotIn("only-the-child", output)
+        self.assertEqual(result.returncode == 0, success, output)
+        return output
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.workspace = self.root / "prompts"
+        self.workspace.mkdir()
+        (self.workspace / "client.md").write_text(PROMPT, encoding="utf8")
+        self.config = self.root / "mcp.json"
+        self.env = {k: v for k, v in os.environ.items() if k.upper() in {
+            "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATH", "LOCALAPPDATA", "APPDATA", "COMSPEC",
+        }}
+        self.env.update(
+            RUNVIL_MCP_CONFIG=str(self.config), OPENAI_API_KEY="fixture",
+            RUNVIL_MODEL="openai/gpt-5", HOME=str(self.root), USERPROFILE=str(self.root),
+        )
+
+    def configure(self, server):
+        self.config.write_text(json.dumps({"mcpServers": {
+            "demo": {
+                "command": sys.executable, "args": ["-u", str(Path(__file__).resolve()), "--stdio"],
+                "cwd": str(self.root), "env": {"TOKEN": "only-the-child"},
+            },
+            "remote": {
+                "url": f"http://127.0.0.1:{server.server_port}/mcp",
+                "headers": {"Authorization": "Bearer server-secret"},
+            },
+        }}), encoding="utf8")
+
+    def exercise(self, *options):
+        args = ["--workspace", "prompts", "--journal", "runs.db", *options]
+        with http_server() as server:
+            self.configure(server)
+            text = self.invoke("client.md", *args)
+            self.assertIn("hello from stdio", text)
+            self.assertIn("hello from http", text)
+            self.assertIn("untrusted_input_", text)
+            self.assertEqual(server.methods.count("tools/call"), 1)
+            self.assertEqual(server.methods.count("initialize"), 1)
+        self.config.write_text("unreadable as JSON", encoding="utf8")
+        for flags in [[], ["--offline"]]:
+            replay = self.invoke("replay", "1", *args, *flags)
+            self.assertIn("hello from stdio", replay)
+            self.assertIn("hello from http", replay)
+        self.assertEqual((self.root / "starts.txt").read_text(), "start\n")
+        (self.workspace / "runvil.toml").write_text("[mcp]\nservers = []\n", encoding="utf8")
+        error = self.invoke("replay", "1", *args, "--offline", success=False)
+        self.assertIn("permissions changed", error)
+
+    def test_linked(self):
+        self.exercise()
+
+    def test_shared_library(self):
+        self.exercise("--plugin", LIB)
+
+    def test_model_sees_only_promoted_schemas_and_can_call_them(self):
+        with http_server() as server:
+            self.configure(server)
+            self.env.update(OPENAI_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1",
+                            RUNVIL_MODEL="openai-responses/gpt-5.4-mini")
+            prompt = PROMPT.split("return tools.call")[0] + """mcp:offer("demo", "greet")
+messages:user("Greet")
+models.loop()
+return messages[#messages].content
+```
+"""
+            (self.workspace / "client.md").write_text(prompt, encoding="utf8")
+            answer = self.invoke("--workspace", "prompts", "client.md", "--journal", "tools.db")
+            self.assertIn("finished", answer)
+            self.assertEqual(len(server.rounds), 4)
+            for request in server.rounds:
+                names = [tool["name"] for tool in request["tools"]]
+                self.assertCountEqual(names, [
+                    "mcp_demo__greet", "mcp_remote__greet", "mcp_remote__other",
+                    "GetDynamicTools", "CallDynamicTool",
+                ])
+            self.assertEqual(server.methods.count("tools/call"), 1)
+            transcript = json.dumps(server.rounds[-1]["input"])
+            self.assertIn("hello from http", transcript)
+            self.assertIn("A second tool", transcript)
+            self.assertIn("hello from stdio", transcript)
+        self.config.write_text("no credentials", encoding="utf8")
+        replay = self.invoke("replay", "1", "--workspace", "prompts", "--journal", "tools.db", "--offline")
+        self.assertIn("finished", replay)
+        self.assertEqual((self.root / "starts.txt").read_text(), "start\n")
+
+    def test_host_selection(self):
+        with http_server() as server:
+            self.configure(server)
+            (self.workspace / "runvil.toml").write_text(
+                '[plugins]\nenable = ["mcp"]\n[mcp]\nservers = ["demo"]\n', encoding="utf8",
+            )
+            error = self.invoke("--workspace", "prompts", "client.md", success=False)
+            self.assertIn("unknown or unavailable MCP namespace or tool", error)
+            self.assertNotIn("tools/call", server.methods)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--stdio"]:
+        serve_stdio()
+    else:
+        unittest.main()

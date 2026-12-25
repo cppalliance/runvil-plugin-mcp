@@ -1,0 +1,440 @@
+//! Application-scoped MCP connections, Host permissions and frozen run catalogs.
+
+mod entry;
+mod prelude;
+mod server;
+
+use runvil_plugin_sdk::{
+    BoxFuture, LuaError, LuaPrelude, LuaValue, Pack, PackInfo, Plugin, PluginHost, PluginRun,
+    Preparation, Refusal, ToolCall, ToolError, ToolErrorKind, ToolInfo, ToolOutput,
+};
+use serde_json::{Value, json};
+use server::{Server, State};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, OnceLock};
+use tokio::{
+    runtime::{Builder, Handle},
+    sync::watch,
+};
+
+#[cfg(feature = "export")]
+runvil_plugin_sdk::export_plugin!(Mcp);
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut result = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(result, "{byte:02x}");
+    }
+    result
+}
+
+/// One loaded Plugin for the application. Missing configuration offers no tools.
+pub struct Mcp {
+    servers: Arc<Servers>,
+    thread: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        std::thread::JoinHandle<()>,
+    )>,
+}
+
+struct Servers {
+    connections: BTreeMap<String, Server>,
+    runtime: Handle,
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        if let Some((stop, thread)) = self.thread.take() {
+            for server in self.servers.connections.values() {
+                if let Some(connection) = &server.connection {
+                    connection.abort();
+                }
+            }
+            let _ = stop.send(());
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Plugin for Mcp {
+    const NAME: &'static str = "mcp";
+    const VERSION: &'static str = env!("CARGO_PKG_VERSION");
+    const PACKS: &'static [PackInfo] = &[PackInfo::new("runvil/mcp")
+        .description("Call permitted MCP servers and promote individual tools or whole namespaces")
+        .help(include_str!("../../../docs/plugin-mcp.md"))];
+
+    fn load() -> Result<Self, Refusal> {
+        Self::load_with("{}")
+    }
+
+    fn load_with(credentials: &str) -> Result<Self, Refusal> {
+        let mut document: Value = serde_json::from_str(credentials)
+            .map_err(|_| Refusal::new("invalid application configuration"))?;
+        let deferred = document.get("mcpDeferred") == Some(&Value::Bool(true));
+        let entries = match document.get_mut("mcpServers").map(Value::take) {
+            None | Some(Value::Null) => Default::default(),
+            Some(Value::Object(entries)) => entries,
+            _ => return Err(Refusal::new("mcpServers requires an object")),
+        };
+        if entries.len() > 128 {
+            return Err(Refusal::new("too many MCP servers"));
+        }
+        let vars = entry::Vars {
+            env: &|k| std::env::var(k).ok(),
+            home: std::env::home_dir().map(|p| p.to_string_lossy().into_owned()),
+        };
+        let mut destinations = BTreeSet::new();
+        let mut parsed = Vec::new();
+        for (name, config) in entries {
+            if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
+                return Err(Refusal::new("invalid MCP namespace"));
+            }
+            let result = entry::parse(&config, &vars);
+            if let Ok(server) = &result
+                && !destinations.insert(server.identity())
+            {
+                return Err(Refusal::new("configure each MCP destination only once"));
+            }
+            parsed.push((name, result));
+        }
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|_| Refusal::new("cannot start MCP runtime"))?;
+        let handle = runtime.handle().clone();
+        let (stop, wait) = tokio::sync::oneshot::channel();
+        let thread = std::thread::Builder::new()
+            .name("runvil-mcp".into())
+            .spawn(move || {
+                runtime.block_on(async {
+                    let _ = wait.await;
+                    // Let cancelled transports reap any local children before stopping I/O.
+                    tokio::task::yield_now().await;
+                });
+            })
+            .map_err(|_| Refusal::new("cannot start MCP runtime thread"))?;
+        let mut connections = BTreeMap::new();
+        for (name, result) in parsed {
+            let (tx, state) = watch::channel(State::Starting);
+            let start = Arc::new(tokio::sync::Notify::new());
+            if !deferred {
+                start.notify_one();
+            }
+            let (identity, connection) = match result {
+                Ok(dest) => {
+                    let gate = start.clone();
+                    let namespace = name.clone();
+                    let identity = dest.identity();
+                    let connection = handle.spawn(async move {
+                        gate.notified().await;
+                        server::run(namespace, dest, server::STARTUP_DEADLINE, tx).await;
+                    });
+                    (identity, Some(connection))
+                }
+                Err(_) => {
+                    tx.send_replace(State::Failed("invalid MCP configuration".into()));
+                    (String::new(), None)
+                }
+            };
+            connections.insert(
+                name,
+                Server {
+                    start,
+                    identity,
+                    state,
+                    connection,
+                },
+            );
+        }
+        Ok(Self {
+            servers: Arc::new(Servers {
+                connections,
+                runtime: handle,
+            }),
+            thread: Some((stop, thread)),
+        })
+    }
+
+    fn attach_host(&self) -> Result<Option<Box<dyn PluginHost>>, Refusal> {
+        self.attach_with("{}")
+    }
+    fn attach_with(&self, settings: &str) -> Result<Option<Box<dyn PluginHost>>, Refusal> {
+        let settings: Value =
+            serde_json::from_str(settings).map_err(|_| Refusal::new("invalid MCP settings"))?;
+        let allowed: BTreeSet<String> = match settings.get("servers") {
+            Some(names) => serde_json::from_value(names.clone())
+                .map_err(|_| Refusal::new("expected a server list"))?,
+            None => self.servers.connections.keys().cloned().collect(),
+        };
+        if !self.servers.connections.is_empty()
+            && allowed
+                .iter()
+                .any(|k| !self.servers.connections.contains_key(k))
+        {
+            return Err(Refusal::new("unknown MCP server"));
+        }
+        Ok(Some(Box::new(Access {
+            servers: self.servers.clone(),
+            allowed,
+            inherit_offline: settings.get("servers").is_none()
+                && self.servers.connections.is_empty(),
+        })))
+    }
+}
+
+#[derive(Clone)]
+struct Access {
+    servers: Arc<Servers>,
+    allowed: BTreeSet<String>,
+    inherit_offline: bool,
+}
+impl PluginHost for Access {
+    fn begin_run(&self) -> Result<Box<dyn PluginRun>, Refusal> {
+        Ok(Box::new(self.clone()))
+    }
+}
+impl PluginRun for Access {
+    fn new_pack(&self, _: &str) -> Result<Box<dyn Pack>, Refusal> {
+        Ok(Box::new(Catalog {
+            access: self.clone(),
+            routes: Arc::default(),
+        }))
+    }
+}
+
+fn local_name(server: &str, name: &str) -> String {
+    use sha2::{Digest, Sha256};
+    fn simple(s: &str) -> bool {
+        s.split('_').all(|w| {
+            !w.is_empty()
+                && w.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+    }
+    if simple(server) && simple(name) && server.len() + name.len() + 2 <= 60 {
+        return format!("{server}__{name}");
+    }
+    let hash = Sha256::digest(serde_json::to_vec(&(server, name)).unwrap_or_default());
+    format!("x_{}", &hex(&hash)[..56])
+}
+
+struct Route {
+    namespace: String,
+    name: String,
+    identity: String,
+    tool: ToolInfo,
+}
+type Routes = BTreeMap<String, Route>;
+struct Catalog {
+    access: Access,
+    routes: Arc<OnceLock<Routes>>,
+}
+
+fn invalid() -> Refusal {
+    Refusal::new("invalid or unauthorized MCP catalog")
+}
+
+impl Access {
+    async fn snapshot(&self, required: bool) -> Result<Routes, Refusal> {
+        // Restoring a catalog never calls snapshot. A live fork with no
+        // recorded catalog starts only the connections selected by this Host.
+        for server in self
+            .allowed
+            .iter()
+            .filter_map(|k| self.servers.connections.get(k))
+        {
+            server.start.notify_one();
+        }
+        if required {
+            let waits = self
+                .allowed
+                .iter()
+                .filter_map(|k| self.servers.connections.get(k))
+                .map(|s| {
+                    let mut rx = s.state.clone();
+                    async move {
+                        let _ = rx.wait_for(|v| !matches!(v, State::Starting)).await;
+                    }
+                });
+            futures_util::future::join_all(waits).await;
+        }
+        let mut routes = Routes::new();
+        let mut failed = Vec::new();
+        let mut size = 0;
+        for namespace in &self.allowed {
+            let Some(server) = self.servers.connections.get(namespace) else {
+                continue;
+            };
+            let value = server.state.borrow();
+            let ready = match &*value {
+                State::Ready(ready) => ready,
+                State::Failed(reason) => {
+                    failed.push(format!("{namespace}: {reason}"));
+                    continue;
+                }
+                State::Starting => continue,
+            };
+            for (name, original) in &ready.catalog {
+                let local = local_name(namespace, name);
+                let mut tool = (**original).clone();
+                tool.pack = None;
+                tool.name = local.clone();
+                size += serde_json::to_vec(&tool).map_err(|_| invalid())?.len();
+                if size > 8_388_608 || routes.len() >= 4096 {
+                    return Err(Refusal::new("MCP catalog exceeds 8 MiB or 4096 tools"));
+                }
+                let route = Route {
+                    namespace: namespace.clone(),
+                    name: name.clone(),
+                    identity: server.identity.clone(),
+                    tool,
+                };
+                if routes.insert(local, route).is_some() {
+                    return Err(invalid());
+                }
+            }
+        }
+        if required && !failed.is_empty() && failed.len() == self.allowed.len() {
+            return Err(Refusal::new(failed.join(", ")));
+        }
+        Ok(routes)
+    }
+
+    fn restore(&self, tools: Vec<ToolInfo>, metadata: &Value) -> Result<Routes, Refusal> {
+        let mut routes = Routes::new();
+        if tools.len() > 4096 || metadata.as_object().ok_or_else(invalid)?.len() != tools.len() {
+            return Err(invalid());
+        }
+        for tool in tools {
+            let row = &metadata[&tool.name];
+            let [namespace, name, identity]: [String; 3] =
+                serde_json::from_value(row.clone()).map_err(|_| invalid())?;
+            if namespace.is_empty()
+                || namespace.len() > 256
+                || namespace.chars().any(char::is_control)
+                || name.is_empty()
+                || name.chars().any(char::is_control)
+                || identity.len() != 64
+                || !identity.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || tool.survives_stop
+                || tool.structured_output
+                || tool.describes_tools
+                || tool.model_only_call
+                || tool.changes_files
+                || !tool.input_schema.is_object()
+                || tool.input_schema.get("type").is_some_and(|t| t != "object")
+                || (!self.inherit_offline && !self.allowed.contains(&namespace))
+                || tool.name != local_name(&namespace, &name)
+                || tool.pack.is_some()
+            {
+                return Err(invalid());
+            }
+            let key = tool.name.clone();
+            if routes
+                .insert(
+                    key,
+                    Route {
+                        namespace,
+                        name,
+                        identity,
+                        tool,
+                    },
+                )
+                .is_some()
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(routes)
+    }
+}
+
+impl Pack for Catalog {
+    fn prepare(&self, mode: Preparation) -> Option<BoxFuture<'static, Result<Value, Refusal>>> {
+        let access = self.access.clone();
+        let target = self.routes.clone();
+        Some(Box::pin(async move {
+            let routes = match mode {
+                Preparation::Restore { tools, metadata } => access.restore(tools, &metadata)?,
+                other => {
+                    access
+                        .snapshot(matches!(other, Preparation::Required))
+                        .await?
+                }
+            };
+            let metadata = routes
+                .iter()
+                .map(|(key, r)| (key.clone(), json!([r.namespace, r.name, r.identity])))
+                .collect();
+            target.set(routes).map_err(|_| invalid())?;
+            Ok(Value::Object(metadata))
+        }))
+    }
+
+    fn tools(&self) -> Vec<ToolInfo> {
+        self.routes
+            .get()
+            .into_iter()
+            .flat_map(|r| r.values())
+            .map(|r| r.tool.clone())
+            .collect()
+    }
+    fn open<'a>(&self, lua: &LuaPrelude<'a>, env: LuaValue<'a>, id: &str) -> Result<(), LuaError> {
+        prelude::install(lua, env, id, self.routes.clone())
+    }
+    fn call<'a>(&'a self, call: ToolCall<'a>) -> BoxFuture<'a, Result<ToolOutput, ToolError>> {
+        Box::pin(async move {
+            let unavailable = || {
+                ToolError::new(
+                    ToolErrorKind::Transport,
+                    "MCP server or tool changed. Start a new run.",
+                )
+            };
+            let route = self
+                .routes
+                .get()
+                .and_then(|r| r.get(call.tool()))
+                .ok_or_else(unavailable)?;
+            let server = self
+                .access
+                .servers
+                .connections
+                .get(&route.namespace)
+                .ok_or_else(unavailable)?;
+            if !self.access.allowed.contains(&route.namespace) || server.identity != route.identity
+            {
+                return Err(unavailable());
+            }
+            if matches!(*server.state.borrow(), State::Starting) {
+                server.start.notify_one();
+                let mut state = server.state.clone();
+                let _ = state.wait_for(|v| !matches!(v, State::Starting)).await;
+            }
+            let peer = {
+                let state = server.state.borrow();
+                let State::Ready(ready) = &*state else {
+                    return Err(unavailable());
+                };
+                let info = ready.catalog.get(&route.name).ok_or_else(unavailable)?;
+                if info.input_schema != route.tool.input_schema {
+                    return Err(unavailable());
+                }
+                ready.peer.clone()
+            };
+            let args = serde_json::from_str(call.arguments()).map_err(|_| {
+                ToolError::new(
+                    ToolErrorKind::InvalidArguments,
+                    "expected a JSON argument object",
+                )
+            })?;
+            server::call(&self.access.servers.runtime, peer, route.name.clone(), args)
+                .await
+                .map(ToolOutput::untrusted)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;
