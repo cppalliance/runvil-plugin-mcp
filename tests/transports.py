@@ -311,18 +311,32 @@ return tools.call(greet, {})
         self.assertIn("hello from http", self.invoke("replay", "1", *args, "--offline"))
 
     def test_model_sees_only_promoted_schemas_and_can_call_them(self):
+        self.exercise_offers(PROMPT.split("return tools.call")[0] + 'mcp:offer("demo", "greet")\n')
+
+    def test_grouped_offers_resolve_every_name_before_promotion(self):
+        prompt = PROMPT.split("tools.offer_dynamic")[0] + """\
+mcp:offer_dynamic("demo")
+assert(not pcall(function() mcp:offer("demo", {"other", "missing"}) end))
+assert(not pcall(function() mcp:offer("demo", {"other", 42}) end))
+mcp:offer("demo", "greet")
+mcp:offer_dynamic("remote", {"greet"})
+mcp:offer("remote", {"greet", "other"})
+"""
+        self.exercise_offers(prompt, "--plugin", LIB)
+
+    def exercise_offers(self, preamble, *options):
+        args = ["--workspace", "prompts", "--journal", "tools.db", *options]
         with http_server() as server:
             self.configure(server)
             self.env.update(OPENAI_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1",
                             RUNVIL_MODEL="openai-responses/gpt-5.4-mini")
-            prompt = PROMPT.split("return tools.call")[0] + """mcp:offer("demo", "greet")
-messages:user("Greet")
+            prompt = preamble + """messages:user("Greet")
 models.loop()
 return messages[#messages].content
 ```
 """
             (self.workspace / "client.md").write_text(prompt, encoding="utf8")
-            answer = self.invoke("--workspace", "prompts", "client.md", "--journal", "tools.db")
+            answer = self.invoke("client.md", *args)
             self.assertIn("finished", answer)
             self.assertEqual(len(server.rounds), 4)
             for request in server.rounds:
@@ -337,7 +351,7 @@ return messages[#messages].content
             self.assertIn("A second tool", transcript)
             self.assertIn("hello from stdio", transcript)
         self.config.write_text("no credentials", encoding="utf8")
-        replay = self.invoke("replay", "1", "--workspace", "prompts", "--journal", "tools.db", "--offline")
+        replay = self.invoke("replay", "1", *args, "--offline")
         self.assertIn("finished", replay)
         self.assertEqual((self.root / "starts.txt").read_text(), "start\n")
 

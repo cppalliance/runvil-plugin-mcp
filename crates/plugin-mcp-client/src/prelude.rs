@@ -1,6 +1,6 @@
 //! Resolve original MCP names against the run's frozen, permitted tools.
 use super::{Routes, local_name};
-use runvil_plugin_sdk::{LuaError, LuaPrelude, LuaValue, drop_userdata, sys::*};
+use runvil_plugin_sdk::{LuaError, LuaKind, LuaPrelude, LuaValue, drop_userdata, sys::*};
 use std::{
     collections::BTreeSet,
     ffi::c_void,
@@ -71,16 +71,18 @@ macro_rules! method {
 
 const METHODS: &[RvMethod] = &[
     method!(offer),
+    method!(offer_dynamic),
     method!(tool),
     method!(servers),
     method!(tools),
 ];
 const OFFER: u32 = 0;
 const GET: u32 = 1;
+const OFFER_DYNAMIC: u32 = 2;
 
 static TYPE: Type = Type(RvUserdataType {
     size: std::mem::size_of::<RvUserdataType>() as u32,
-    user_values: 2,
+    user_values: 3,
     name: text("mcp"),
     methods: METHODS.as_ptr(),
     method_count: METHODS.len(),
@@ -114,6 +116,12 @@ pub(super) fn install<'a>(
     };
     lua.set_user_value(object, &TYPE.0, OFFER, lua.get_field(tools, "offer")?)?;
     lua.set_user_value(object, &TYPE.0, GET, lua.get_field(tools, "get")?)?;
+    lua.set_user_value(
+        object,
+        &TYPE.0,
+        OFFER_DYNAMIC,
+        lua.get_field(tools, "offer_dynamic")?,
+    )?;
     lua.set_field(env, "mcp", object)
 }
 
@@ -152,29 +160,56 @@ fn tool<'a>(lua: &LuaPrelude<'a>, index: &Index, args: &[LuaValue<'a>]) -> Resul
 }
 
 fn offer<'a>(lua: &LuaPrelude<'a>, index: &Index, args: &[LuaValue<'a>]) -> Result<(), LuaError> {
+    select(lua, index, args, OFFER, "mcp:offer")
+}
+
+fn offer_dynamic<'a>(
+    lua: &LuaPrelude<'a>,
+    index: &Index,
+    args: &[LuaValue<'a>],
+) -> Result<(), LuaError> {
+    select(lua, index, args, OFFER_DYNAMIC, "mcp:offer_dynamic")
+}
+
+fn select<'a>(
+    lua: &LuaPrelude<'a>,
+    index: &Index,
+    args: &[LuaValue<'a>],
+    slot: u32,
+    who: &str,
+) -> Result<(), LuaError> {
     if !(2..=3).contains(&args.len()) {
-        return Err(LuaError::new("expected mcp:offer(server [, tool])"));
+        return Err(LuaError::new(format!(
+            "expected {who}(server [, name or list])"
+        )));
     }
     let namespace = lua.string_str(args[1])?;
     let unknown = || LuaError::new("unknown or unavailable MCP namespace or tool");
-    let target = if let Some(arg) = args.get(2) {
-        let id = index
-            .tool_id(&namespace, &lua.string_str(*arg)?)?
-            .ok_or_else(unknown)?;
-        lua.new_string(id)?
-    } else {
-        let ids: Vec<_> = index
+    let resolve = |name: &str| index.tool_id(&namespace, name)?.ok_or_else(unknown);
+    // Resolve the whole selection before changing the section's offers.
+    let ids: Vec<String> = match args.get(2) {
+        None => index
             .routes()?
             .iter()
             .filter(|(_, r)| r.namespace == namespace)
             .map(|(id, _)| format!("{}/{id}", index.pack))
-            .collect();
-        if ids.is_empty() {
-            return Err(unknown());
+            .collect(),
+        Some(arg) if arg.kind() == LuaKind::Table => {
+            let encoded = lua.string_bytes(lua.to_json(who, *arg)?)?;
+            let names: Vec<String> = serde_json::from_slice(&encoded)
+                .map_err(|_| LuaError::new(format!("{who} expects a list of tool names")))?;
+            names
+                .iter()
+                .map(|name| resolve(name))
+                .collect::<Result<_, _>>()?
         }
-        lua.from_json("mcp:offer", &serde_json::json!(ids).to_string())?
+        Some(arg) => vec![resolve(&lua.string_str(*arg)?)?],
     };
-    let offer = lua.user_value(args[0], &TYPE.0, OFFER)?;
+    if ids.is_empty() {
+        return Err(unknown());
+    }
+    let target = lua.from_json(who, &serde_json::json!(ids).to_string())?;
+    let offer = lua.user_value(args[0], &TYPE.0, slot)?;
     lua.call(offer, &[target], 0)?;
     Ok(())
 }

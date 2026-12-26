@@ -10,6 +10,15 @@ mcp:offer("linear")
 
 The selected tool and all Linear tools become static for this section. Other tools remain discoverable. Select before the first model loop. Remote descriptions and results come from the configured servers. A new run sees a new snapshot.
 
+To limit discovery to a few tools, select them by their original names:
+
+```lua
+mcp:offer_dynamic("github", { "get_issue", "list_issues", "search_issues" })
+mcp:offer("github", "get_issue")
+```
+
+The model sees `get_issue` each round and can discover the other two. Both methods accept a server alone, one tool name, or a nonempty list of names. The plugin checks every name before offering any of them. A static offer wins over a dynamic offer in either order.
+
 ## Find and call a tool from Lua
 
 Use the server and tool names exactly as configured and published, including case and punctuation.
