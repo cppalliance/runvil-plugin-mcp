@@ -304,6 +304,24 @@ class Transports(unittest.TestCase):
         error = self.invoke("replay", "1", *args, "--offline", success=False)
         self.assertIn("permissions changed", error)
 
+    def test_dynamic_help_comes_from_the_exported_plugin(self):
+        with http_server() as server:
+            self.configure(server)
+            help_text = subprocess.run(
+                [AGENT, "doc", "mcp", "--plugin", LIB, "--no-default-plugins"],
+                cwd=self.root, env=self.env, capture_output=True, text=True, timeout=15, check=True,
+            ).stdout
+            self.assertEqual(server.methods, [])
+            self.assertFalse((self.root / "starts.txt").exists())
+        for topic in (
+            "mcp:servers()", "mcp:tools(server)", "mcp:tool(server, name)",
+            "mcp:offer(", "mcp:offer_dynamic(", "structuredContent", "isError",
+            "RUNVIL_MCP_CONFIG", "mcpResolvedServers", "runvil.toml", "mcpDeferred",
+            MODERN, LEGACY, "2024-11-05", "2 minutes", "5 minutes", "8 MiB",
+            "Offline replay", "cancellation", "authorization challenge",
+        ):
+            self.assertIn(topic, help_text)
+
     def test_linked(self):
         self.exercise(lifecycle="modern")
 

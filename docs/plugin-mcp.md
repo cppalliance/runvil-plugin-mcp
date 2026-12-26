@@ -1,6 +1,8 @@
 # MCP servers
 
-Declare `uses: [mcp]` to wait for the permitted servers and install the `mcp` userdata. Server names are namespaces. Use exact names from the application's MCP configuration.
+Declare `uses: [mcp]` in the prompt header to install the `mcp` userdata and wait for the selected servers. Use the exact server names from the application's configuration. A script can call a tool without offering it to the model.
+
+## Choose what the model sees
 
 ```lua
 tools.offer_dynamic("mcp")
@@ -8,7 +10,7 @@ mcp:offer("github", "get_issue")
 mcp:offer("linear")
 ```
 
-The selected tool and all Linear tools become static for this section. Other tools remain discoverable. Select before the first model loop. Remote descriptions and results come from the configured servers. A new run sees a new snapshot.
+The selected tool and all Linear tools become static for this section. Other tools remain discoverable through `GetDynamicTools` and `CallDynamicTool`. Make all offers before the first round of `models.loop()`. Starting another section lets you choose again.
 
 To limit discovery to a few tools, select them by their original names:
 
@@ -33,8 +35,58 @@ return tools.call(issue, { owner = "example", repo = "project", issue_number = 4
 
 `mcp:servers()` lists the permitted servers with at least one tool in this run. `mcp:tools(server)` lists their original tool names, or an empty list for an unavailable server. Both lists are sorted. All three lookups use the frozen catalog, including on replay.
 
-Simple IDs such as `mcp/github__get_issue` still work.
+Simple IDs such as `mcp/github__get_issue` still work. For names with punctuation, mixed case or long components, use `mcp:tool` instead of constructing an ID.
+
+## Results and errors
+
+`tools.call` returns a string. The client joins text blocks and embedded text resources with blank lines. A resource link becomes a URI label. Images, audio and binary resources become placeholders. If the server sends an empty content list, the client returns `structuredContent` as JSON text when present, otherwise an empty string. When both are present, content blocks take precedence.
+
+Treat descriptions, annotations and results as external data. The plugin marks tool output untrusted. Lua receives the text verbatim. Read-only and idempotent hints describe a server's claims, not permission to call it.
+
+Catch a failed direct call with `pcall` when the script can recover. Invalid parameters mean the caller should check `tool.parameters`. For an authorization challenge, check the server credentials and granted permissions. A server's `isError` result raises a tool error with the server's text; protocol errors use client-written messages.
+
+## Configure and select servers
+
+In Runvil Agent, use `runvil auth` to manage MCP Servers. Set `RUNVIL_MCP_CONFIG` to use a JSON file instead of the KeyStore. For example:
+
+```json
+{
+  "mcpServers": {
+    "notes": {
+      "url": "https://example.org/mcp",
+      "headers": { "Authorization": "Bearer ${env:NOTES_TOKEN}" }
+    }
+  }
+}
+```
+
+Each entry uses either `url` for Streamable HTTP or `command` for stdio. Supply local arguments as an `args` array of strings, an optional working directory as `cwd`, and child environment variables as an `env` object of strings. The child starts with a cleared environment. On Windows specify an executable ending in .exe. HTTP redirects are disabled. Leave protocol headers, including `Mcp-Param-*`, to the client.
+
+File entries expand `${env:NAME}` and `${userHome}` at load. Embedding applications can supply already resolved entries in `mcpResolvedServers` with literal values and absolute executable and working directory paths. Use each name and destination only once. Restart a running Agent daemon after changing its server configuration.
+
+In the workspace's `runvil.toml`, select the servers this workspace may use:
+
+```toml
+[mcp]
+servers = ["notes"]
+```
+
+Omit the section to inherit all enabled servers. Use `servers = []` to select none. A model offer chooses among permitted tools; it cannot grant access to another server.
+
+## Startup, limits and replay
+
+The first run selecting a server starts its connection. Later runs in the same application share that connection. Both transports try `server/discover` for 2026-07-28 and fall back to `initialize` for older servers. Supported handshake revisions are 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05. For HTTP use Streamable HTTP rather than the earlier standalone SSE transport.
+
+Each startup attempt has 2 minutes to negotiate and list tools. A required Pack waits for the first attempts. If some servers fail, the others remain usable. If all selected servers fail, preparation reports their reasons. An optional Pack takes only tools ready at snapshot time. Check `mcp:servers()` to see which servers contributed tools.
+
+- Application: up to 128 configured servers.
+- Per server: up to 64 listing pages, 1,000 tools and 2 MiB of serialized tool definitions.
+- Per run: up to 4,096 tools and 8 MiB of serialized tool definitions.
+
+Each run freezes its tool names, schemas and routes. Offline replay restores that catalog and the recorded answers without contacting the servers. Hosts can set `mcpDeferred` for a continuation to postpone connection startup until live work. A live call checks the server selection, destination, tool name and input schema again. Start a new run if the tool changed.
 
 ## Connection failures
+
+The client allows 5 minutes for a dispatched call. On timeout or cancellation it stops waiting and requests cancellation when possible. Cancellation cannot undo work the server already completed.
 
 If a legacy HTTP session expires, the current call fails. The client reconnects and checks the new tool list for future calls. It never resubmits the failed call. A lost response can leave the outcome unknown, so check the remote state before repeating a write.
