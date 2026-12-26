@@ -265,6 +265,38 @@ class Transports(unittest.TestCase):
     def test_shared_library(self):
         self.exercise("--plugin", LIB, lifecycle="modern")
 
+    def test_lua_catalog_uses_original_names_and_replays_offline(self):
+        prompt = PROMPT.split("tools.offer_dynamic")[0] + """\
+local servers = mcp:servers()
+assert(#servers == 1 and servers[1] == "Docs.Team")
+local names = mcp:tools("Docs.Team")
+assert(#names == 2 and names[1] == "greet" and names[2] == "other")
+assert(#mcp:tools("demo") == 0 and mcp:tool("demo", "greet") == nil)
+assert(mcp:tool("Docs.Team", "Greet") == nil)
+local greet = mcp:tool("Docs.Team", "greet")
+assert(greet.description == "Greet" and greet.parameters.type == "object")
+assert(greet == tools.get(greet.id))
+tools.offer(greet)
+return tools.call(greet, {})
+```
+"""
+        (self.workspace / "client.md").write_text(prompt, encoding="utf8")
+        (self.workspace / "runvil.toml").write_text(
+            '[mcp]\nservers = ["Docs.Team"]\n', encoding="utf8",
+        )
+        args = ["--workspace", "prompts", "--plugin", LIB, "--journal", "catalog.db"]
+        with http_server() as server:
+            self.configure(server)
+            config = json.loads(self.config.read_text(encoding="utf8"))
+            entries = config["mcpServers"]
+            entries["Docs.Team"] = entries.pop("remote")
+            self.config.write_text(json.dumps(config), encoding="utf8")
+            self.assertIn("hello from http", self.invoke("client.md", *args))
+            self.assertEqual(server.methods.count("tools/list"), 1)
+            self.assertEqual(server.methods.count("tools/call"), 1)
+        self.config.unlink()
+        self.assertIn("hello from http", self.invoke("replay", "1", *args, "--offline"))
+
     def test_model_sees_only_promoted_schemas_and_can_call_them(self):
         with http_server() as server:
             self.configure(server)
