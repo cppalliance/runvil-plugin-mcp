@@ -352,7 +352,7 @@ fn retry_delay(failures: u32) -> Duration {
     Duration::from_secs(1 << failures.min(6)).min(Duration::from_mins(1))
 }
 
-/// Serializes a string as compact JSON.
+/// Preserve the server's original name and annotations until the run assigns an ID.
 fn mcp_tool_info(namespace: &str, tool: rmcp::model::Tool) -> ToolInfo {
     let name = tool.name.into_owned();
     let annotations = tool.annotations;
@@ -388,6 +388,39 @@ fn mcp_tool_info(namespace: &str, tool: rmcp::model::Tool) -> ToolInfo {
     info
 }
 
+/// Apply the same limits to an original server listing and a restored one.
+#[derive(Default)]
+pub(crate) struct ListingBudget {
+    count: usize,
+    bytes: usize,
+}
+
+impl ListingBudget {
+    pub(crate) fn accept(&mut self, info: &ToolInfo) -> Result<(), &'static str> {
+        if self.count >= MAX_TOOLS
+            || info.name.is_empty()
+            || info.name.chars().any(char::is_control)
+            || !info.input_schema.is_object()
+            || info.input_schema.get("type").is_some_and(|t| t != "object")
+            || info.output_schema.as_ref().is_some_and(|s| !s.is_object())
+            || info.description.len() > runvil_plugin_sdk::sys::RV_MAX_TOOL_TEXT
+        {
+            return Err("invalid or oversized MCP catalog");
+        }
+        let bytes = serde_json::to_vec(info)
+            .map_err(|_| "invalid MCP tool")?
+            .len();
+        if bytes > runvil_plugin_sdk::sys::RV_MAX_TOOL_JSON - 128
+            || self.bytes + bytes > MAX_CATALOG_BYTES
+        {
+            return Err("invalid or oversized MCP catalog");
+        }
+        self.bytes += bytes;
+        self.count += 1;
+        Ok(())
+    }
+}
+
 async fn list_ready(
     namespace: &str,
     service: &RunningService<RoleClient, ClientConfig>,
@@ -395,7 +428,7 @@ async fn list_ready(
     let mut catalog = BTreeMap::new();
     let mut cursor = None;
     let mut seen = HashSet::new();
-    let mut size = 0;
+    let mut budget = ListingBudget::default();
     for _ in 0..MAX_TOOL_PAGES {
         let result = service
             .list_tools(Some(PaginatedRequestParams::default().with_cursor(cursor)))
@@ -403,20 +436,7 @@ async fn list_ready(
             .map_err(|e| format!("listing MCP tools failed: {}", service_cause(&e)))?;
         for tool in result.tools {
             let info = mcp_tool_info(namespace, tool);
-            let bytes = serde_json::to_vec(&info)
-                .map_err(|_| "invalid MCP tool")?
-                .len();
-            size += bytes;
-            if info.name.is_empty()
-                || info.name.chars().any(char::is_control)
-                || info.input_schema.get("type").is_some_and(|t| t != "object")
-                || info.description.len() > runvil_plugin_sdk::sys::RV_MAX_TOOL_TEXT
-                || bytes > runvil_plugin_sdk::sys::RV_MAX_TOOL_JSON - 128
-                || size > MAX_CATALOG_BYTES
-                || catalog.len() >= MAX_TOOLS
-            {
-                return Err("invalid or oversized MCP catalog".into());
-            }
+            budget.accept(&info)?;
             if catalog.insert(info.name.clone(), Arc::new(info)).is_some() {
                 return Err("duplicate MCP tool".into());
             }

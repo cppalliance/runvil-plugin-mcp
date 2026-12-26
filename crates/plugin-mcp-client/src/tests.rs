@@ -68,6 +68,61 @@ fn playback_preserves_explicit_empty_selection_and_rejects_tampered_routes() {
     let mut forged = tool();
     forged.survives_stop = true;
     assert!(!attempt("{}", restore(forged, "greet")));
+    assert!(!attempt(
+        "{}",
+        restore(tool().with_observe_replay(true), "greet")
+    ));
+    assert!(!attempt(
+        "{}",
+        restore(tool().with_wire_name("other"), "greet")
+    ));
+    assert!(!attempt(
+        "{}",
+        restore(tool().with_output_schema(json!(42)), "greet")
+    ));
+    let mut oversized = tool();
+    oversized.description = "x".repeat(runvil_plugin_sdk::sys::RV_MAX_TOOL_TEXT + 1);
+    assert!(!attempt("{}", restore(oversized, "greet")));
+}
+
+#[test]
+fn restoration_checks_server_identity_and_both_catalog_budgets() {
+    let plugin = Mcp::load().unwrap();
+    let access = Access {
+        servers: plugin.servers.clone(),
+        allowed: BTreeSet::new(),
+        inherit_offline: true,
+    };
+    let listing = |servers: usize, count: usize, text: usize| {
+        let mut tools = Vec::new();
+        let mut rows = serde_json::Map::new();
+        for n in 0..servers {
+            let namespace = format!("demo{n}");
+            for i in 0..count {
+                let name = format!("tool{i}");
+                let local = local_name(&namespace, &name);
+                rows.insert(local.clone(), json!([namespace, name, format!("{n:064x}")]));
+                tools.push(ToolInfo::new(
+                    local,
+                    "x".repeat(text),
+                    json!({"type":"object"}),
+                ));
+            }
+        }
+        (tools, Value::Object(rows))
+    };
+    let (tools, mut rows) = listing(1, 2, 1);
+    assert!(access.restore(tools.clone(), &rows).is_ok());
+    rows["demo0__tool1"][2] = json!("a".repeat(64));
+    assert!(access.restore(tools, &rows).is_err());
+
+    // Four listings fit in 8 MiB. A fifth fits alone but not in the same run.
+    let (tools, rows) = listing(4, 31, 65_536);
+    assert!(access.restore(tools, &rows).is_ok());
+    for (servers, count, text) in [(1, 32, 65_536), (5, 31, 65_536), (1, 1001, 1), (129, 1, 1)] {
+        let (tools, rows) = listing(servers, count, text);
+        assert!(access.restore(tools, &rows).is_err(), "{servers} x {count}");
+    }
 }
 
 #[test]

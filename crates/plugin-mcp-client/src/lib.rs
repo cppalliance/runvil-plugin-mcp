@@ -17,6 +17,10 @@ use tokio::{
     sync::watch,
 };
 
+const MAX_SERVERS: usize = 128;
+const MAX_RUN_TOOLS: usize = 4096;
+const MAX_RUN_BYTES: usize = 8 * 1024 * 1024;
+
 #[cfg(feature = "export")]
 runvil_plugin_sdk::export_plugin!(Mcp);
 
@@ -82,7 +86,7 @@ impl Plugin for Mcp {
             Some(Value::Object(entries)) => entries,
             _ => return Err(Refusal::new("mcpResolvedServers requires an object")),
         };
-        if entries.len().saturating_add(resolved_entries.len()) > 128 {
+        if entries.len().saturating_add(resolved_entries.len()) > MAX_SERVERS {
             return Err(Refusal::new("too many MCP servers"));
         }
         let vars = entry::Vars {
@@ -260,6 +264,39 @@ fn invalid() -> Refusal {
     Refusal::new("invalid or unauthorized MCP catalog")
 }
 
+#[derive(Default)]
+struct RunCatalog {
+    routes: Routes,
+    bytes: usize,
+}
+
+impl RunCatalog {
+    fn insert(
+        &mut self,
+        namespace: &str,
+        identity: &str,
+        mut tool: ToolInfo,
+    ) -> Result<(), Refusal> {
+        let local = local_name(namespace, &tool.name);
+        let name = std::mem::replace(&mut tool.name, local.clone());
+        tool.pack = None;
+        self.bytes += serde_json::to_vec(&tool).map_err(|_| invalid())?.len();
+        if self.bytes > MAX_RUN_BYTES || self.routes.len() >= MAX_RUN_TOOLS {
+            return Err(Refusal::new("MCP catalog exceeds 8 MiB or 4096 tools"));
+        }
+        let route = Route {
+            namespace: namespace.to_owned(),
+            name,
+            identity: identity.to_owned(),
+            tool,
+        };
+        if self.routes.insert(local, route).is_some() {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
 impl Access {
     async fn snapshot(&self, required: bool) -> Result<Routes, Refusal> {
         // Restoring a catalog never calls snapshot. A live fork with no
@@ -284,9 +321,8 @@ impl Access {
                 });
             futures_util::future::join_all(waits).await;
         }
-        let mut routes = Routes::new();
+        let mut catalog = RunCatalog::default();
         let mut failed = Vec::new();
-        let mut size = 0;
         for namespace in &self.allowed {
             let Some(server) = self.servers.connections.get(namespace) else {
                 continue;
@@ -300,78 +336,71 @@ impl Access {
                 }
                 State::Starting => continue,
             };
-            for (name, original) in &ready.catalog {
-                let local = local_name(namespace, name);
-                let mut tool = (**original).clone();
-                tool.pack = None;
-                tool.name = local.clone();
-                size += serde_json::to_vec(&tool).map_err(|_| invalid())?.len();
-                if size > 8_388_608 || routes.len() >= 4096 {
-                    return Err(Refusal::new("MCP catalog exceeds 8 MiB or 4096 tools"));
-                }
-                let route = Route {
-                    namespace: namespace.clone(),
-                    name: name.clone(),
-                    identity: server.identity.clone(),
-                    tool,
-                };
-                if routes.insert(local, route).is_some() {
-                    return Err(invalid());
-                }
+            for original in ready.catalog.values() {
+                catalog.insert(namespace, &server.identity, (**original).clone())?;
             }
         }
         if required && !failed.is_empty() && failed.len() == self.allowed.len() {
             return Err(Refusal::new(failed.join(", ")));
         }
-        Ok(routes)
+        Ok(catalog.routes)
     }
 
     fn restore(&self, tools: Vec<ToolInfo>, metadata: &Value) -> Result<Routes, Refusal> {
-        let mut routes = Routes::new();
-        if tools.len() > 4096 || metadata.as_object().ok_or_else(invalid)?.len() != tools.len() {
+        let mut catalog = RunCatalog::default();
+        let mut listings = BTreeMap::new();
+        if tools.len() > MAX_RUN_TOOLS
+            || metadata.as_object().ok_or_else(invalid)?.len() != tools.len()
+        {
             return Err(invalid());
         }
-        for tool in tools {
-            let row = &metadata[&tool.name];
-            let [namespace, name, identity]: [String; 3] =
-                serde_json::from_value(row.clone()).map_err(|_| invalid())?;
+        for mut tool in tools {
+            let Some(
+                [
+                    Value::String(namespace),
+                    Value::String(name),
+                    Value::String(identity),
+                ],
+            ) = metadata[&tool.name].as_array().map(Vec::as_slice)
+            else {
+                return Err(invalid());
+            };
             if namespace.is_empty()
                 || namespace.len() > 256
                 || namespace.chars().any(char::is_control)
-                || name.is_empty()
-                || name.chars().any(char::is_control)
                 || identity.len() != 64
                 || !identity.bytes().all(|byte| byte.is_ascii_hexdigit())
                 || tool.survives_stop
                 || tool.structured_output
+                || tool.observe_replay
                 || tool.describes_tools
                 || tool.model_only_call
                 || tool.changes_files
-                || !tool.input_schema.is_object()
-                || tool.input_schema.get("type").is_some_and(|t| t != "object")
-                || (!self.inherit_offline && !self.allowed.contains(&namespace))
-                || tool.name != local_name(&namespace, &name)
+                || tool.wire_name.is_some()
+                || (!self.inherit_offline && !self.allowed.contains(namespace))
                 || tool.pack.is_some()
             {
                 return Err(invalid());
             }
-            let key = tool.name.clone();
-            if routes
-                .insert(
-                    key,
-                    Route {
-                        namespace,
-                        name,
-                        identity,
-                        tool,
-                    },
-                )
-                .is_some()
-            {
+            let (expected, budget) = listings
+                .entry(namespace)
+                .or_insert_with(|| (identity, server::ListingBudget::default()));
+            if *expected != identity {
                 return Err(invalid());
             }
+            // Measure the original listing before replacing long names with local IDs.
+            let key = std::mem::replace(&mut tool.name, name.clone());
+            tool.pack = Some(namespace.clone());
+            budget.accept(&tool).map_err(|_| invalid())?;
+            if key != local_name(namespace, name) {
+                return Err(invalid());
+            }
+            catalog.insert(namespace, identity, tool)?;
         }
-        Ok(routes)
+        if listings.len() > MAX_SERVERS {
+            return Err(invalid());
+        }
+        Ok(catalog.routes)
     }
 }
 
