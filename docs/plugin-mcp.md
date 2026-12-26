@@ -24,4 +24,8 @@ return tools.call(issue, { owner = "example", repo = "project", issue_number = 4
 
 `mcp:servers()` lists the permitted servers with at least one tool in this run. `mcp:tools(server)` lists their original tool names, or an empty list for an unavailable server. Both lists are sorted. All three lookups use the frozen catalog, including on replay.
 
-Simple IDs such as `mcp/github__get_issue` still work. A failed connection never retries a dispatched call.
+Simple IDs such as `mcp/github__get_issue` still work.
+
+## Connection failures
+
+If a legacy HTTP session expires, the current call fails. The client reconnects and checks the new tool list for future calls. It never resubmits the failed call. A lost response can leave the outcome unknown, so check the remote state before repeating a write.

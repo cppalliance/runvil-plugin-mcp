@@ -29,7 +29,7 @@ use rmcp::transport::streamable_http_client::{
 use runvil_plugin_sdk::{ToolError as Error, ToolErrorKind as ErrorCode, ToolInfo};
 use serde_json::Value;
 use tokio::runtime::Handle;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
 use crate::entry::Destination;
@@ -53,9 +53,8 @@ const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
 /// types are `#[non_exhaustive]`, so a new kind reaches this text.
 const UNSUPPORTED: &str = "[unsupported content omitted]";
 
-/// Where a server is. It leaves `Starting` when the first attempt settles
-/// and never returns to it. A `Failed` server moves to `Ready` when a later
-/// attempt succeeds, and a `Ready` one stays `Ready`.
+/// The current connection. A legacy session can return to `Starting` while
+/// a replacement negotiates and lists its tools.
 #[derive(Debug)]
 pub(crate) enum State {
     Starting,
@@ -149,6 +148,7 @@ fn scrub_error(error: StreamableHttpError<reqwest::Error>) -> StreamableHttpErro
 struct HttpClient {
     inner: reqwest::Client,
     startup: watch::Receiver<StartupGate>,
+    expired: Arc<Notify>,
 }
 
 impl HttpClient {
@@ -157,7 +157,7 @@ impl HttpClient {
         F: Future<Output = Result<T, StreamableHttpError<reqwest::Error>>>,
     {
         let gate = *self.startup.borrow();
-        match gate {
+        let result = match gate {
             StartupGate::Disarmed => fut.await.map_err(scrub_error),
             StartupGate::Cancelled => Err(StreamableHttpError::TransportChannelClosed),
             StartupGate::Active => {
@@ -168,7 +168,12 @@ impl HttpClient {
                     res = fut => res.map_err(scrub_error),
                 }
             }
+        };
+        if matches!(result, Err(StreamableHttpError::SessionExpired)) {
+            // Reconnect for future calls. The failed request still gets its error.
+            self.expired.notify_one();
         }
+        result
     }
 
     fn guard_post(&self, response: StreamableHttpPostResponse) -> StreamableHttpPostResponse {
@@ -483,6 +488,8 @@ pub(crate) async fn run(
     loop {
         let (gate_tx, gate_rx) = watch::channel(StartupGate::Active);
         let guard = StartupGuard(Some(gate_tx));
+        // A late response from an old session must not retire its replacement.
+        let expired = Arc::new(Notify::new());
         // The headers go through the config, never a caller-built client, and
         // never `auth_header`, which adds `Bearer` itself and would double the
         // one an `Authorization` value already holds.
@@ -508,6 +515,7 @@ pub(crate) async fn run(
                                 HttpClient {
                                     inner: client.clone(),
                                     startup: gate_rx,
+                                    expired: expired.clone(),
                                 },
                                 StreamableHttpClientTransportConfig::with_uri(remote.url.clone())
                                     // Session recovery would repeat the original tools/call.
@@ -533,8 +541,14 @@ pub(crate) async fn run(
             Ok(Ok((service, ready))) => {
                 state.send_replace(State::Ready(ready));
                 failures = 0;
-                let _ = service.waiting().await;
-                "MCP connection closed".to_owned()
+                tokio::select! {
+                    _ = service.waiting() => "MCP connection closed".to_owned(),
+                    _ = expired.notified() => {
+                        state.send_replace(State::Starting);
+                        tokio::time::sleep(retry_delay(0)).await;
+                        continue;
+                    }
+                }
             }
             Ok(Err(reason)) => reason,
             Err(_) => format!(
@@ -753,6 +767,7 @@ mod tests {
         let client = HttpClient {
             inner: reqwest::Client::builder().no_proxy().build().unwrap(),
             startup,
+            expired: Arc::default(),
         };
         let message = serde_json::from_value(serde_json::json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/list"
