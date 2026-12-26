@@ -83,7 +83,9 @@ Each startup attempt has 2 minutes to negotiate and list tools. A required Pack 
 - Per server: up to 64 listing pages, 1,000 tools and 2 MiB of serialized tool definitions.
 - Per run: up to 4,096 tools and 8 MiB of serialized tool definitions.
 
-Each run freezes its tool names, schemas and routes. Offline replay restores that catalog and the recorded answers without contacting the servers. Hosts can set `mcpDeferred` for a continuation to postpone connection startup until live work. A live call checks the server selection, destination, tool name and input schema again. Start a new run if the tool changed.
+Each run freezes its tool names, schemas and routes. When a listing page's `ttlMs` expires, the next required run waits for a refreshed catalog. Concurrent requests for the same expired listing share the refresh. A zero lifetime allows the current snapshot and asks for a fresh listing on the next run. An optional Pack can use the last complete listing while a refresh starts. Older servers without cache hints keep their listing until reconnection.
+
+Offline replay restores the frozen catalog and the recorded answers without contacting the servers. Hosts can set `mcpDeferred` for a continuation to postpone connection startup until live work. A live call checks the server selection, destination, tool name and input schema again. Start a new run if the tool changed.
 
 ## Connection failures
 

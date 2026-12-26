@@ -312,19 +312,12 @@ impl Access {
         if self.servers.deferred {
             self.start_selected();
         }
-        if required {
-            let waits = self
-                .allowed
-                .iter()
-                .filter_map(|k| self.servers.connections.get(k))
-                .map(|s| {
-                    let mut rx = s.state.clone();
-                    async move {
-                        let _ = rx.wait_for(|v| !v.pending()).await;
-                    }
-                });
-            futures_util::future::join_all(waits).await;
-        }
+        let waits = self
+            .allowed
+            .iter()
+            .filter_map(|k| self.servers.connections.get(k))
+            .map(|server| server.prepare(required));
+        futures_util::future::join_all(waits).await;
         let mut catalog = RunCatalog::default();
         let mut failed = Vec::new();
         for namespace in &self.allowed {
@@ -340,6 +333,7 @@ impl Access {
                 }
                 State::Starting | State::Ready(_) => continue,
             };
+            ready.mark_used();
             for original in ready.catalog.values() {
                 catalog.insert(namespace, &server.identity, (**original).clone())?;
             }

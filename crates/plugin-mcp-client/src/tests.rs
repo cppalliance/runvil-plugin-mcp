@@ -232,6 +232,87 @@ fn a_destination_has_one_credential_identity() {
     }
 }
 
+// One client request per loopback connection, as the test replies with Connection: close.
+async fn reply_once(listener: &tokio::net::TcpListener, method: &str, result: Value) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let (socket, _) = listener.accept().await.unwrap();
+    let mut socket = BufReader::new(socket);
+    let mut length = None;
+    loop {
+        let mut line = String::new();
+        assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            length = Some(value.trim().parse::<usize>().unwrap());
+        }
+    }
+    let mut body = vec![0; length.unwrap()];
+    socket.read_exact(&mut body).await.unwrap();
+    let request: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(request["method"], method);
+    let response = json!({"jsonrpc":"2.0", "id":request["id"], "result":result}).to_string();
+    let http = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+        response.len()
+    );
+    socket.write_all(http.as_bytes()).await.unwrap();
+}
+
+#[tokio::test]
+async fn expired_pages_refresh_once_for_concurrent_runs_without_mutating_old_tools() {
+    use tokio::time::{Duration, timeout};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let plugin = Mcp::load_with(&json!({"mcpServers":{"demo":{"url":url}}}).to_string()).unwrap();
+    let prepare = || async {
+        let pack = catalog_for(&plugin, "{}");
+        pack.prepare(Preparation::Required).unwrap().await.unwrap();
+        pack
+    };
+    let page = |name: &str, ttl: u64| {
+        json!({
+            "resultType":"complete", "ttlMs":ttl, "cacheScope":"private",
+            "tools":[{"name":name,"inputSchema":{"type":"object"}}]
+        })
+    };
+    timeout(Duration::from_secs(10), async {
+        let initial = async {
+            reply_once(
+                &listener,
+                "server/discover",
+                json!({
+                    "resultType":"complete", "supportedVersions":["2026-07-28"],
+                    "capabilities":{"tools":{}}, "ttlMs":0, "cacheScope":"private"
+                }),
+            )
+            .await;
+            let mut first = page("first", 60_000);
+            first["nextCursor"] = json!("page2");
+            reply_once(&listener, "tools/list", first).await;
+            reply_once(&listener, "tools/list", page("old", 0)).await;
+        };
+        let (old, ()) = tokio::join!(prepare(), initial);
+        let names = |pack: &dyn Pack| pack.tools().into_iter().map(|t| t.name).collect::<Vec<_>>();
+        assert_eq!(names(&*old), ["demo__first", "demo__old"]);
+        let (a, b, ()) = tokio::join!(
+            prepare(),
+            prepare(),
+            reply_once(&listener, "tools/list", page("new", 60_000))
+        );
+        // RMCP reuses the still-fresh first page and requests only page two.
+        assert_eq!(names(&*a), ["demo__first", "demo__new"]);
+        assert_eq!(names(&*b), ["demo__first", "demo__new"]);
+        assert_eq!(names(&*prepare().await), ["demo__first", "demo__new"]);
+        assert_eq!(names(&*old), ["demo__first", "demo__old"]);
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn only_file_configuration_expands_variables() {
     let vars = entry::Vars {

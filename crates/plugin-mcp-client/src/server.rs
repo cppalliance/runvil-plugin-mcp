@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt as _;
 use reqwest::header::{HeaderName, HeaderValue};
@@ -19,7 +19,7 @@ use rmcp::model::{
 };
 use rmcp::service::{
     ClientInitializeError, ClientLifecycleMode, ClientServiceExt, Peer, PeerRequestOptions,
-    RoleClient, RunningService,
+    RoleClient,
 };
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::common::client_side_sse::BoxedSseResponse;
@@ -92,9 +92,23 @@ impl Session {
 #[derive(Debug)]
 pub(crate) struct Ready {
     session: Arc<Session>,
+    refresh: Arc<Notify>,
+    expires: Option<Instant>,
+    used: AtomicBool,
     pub(crate) peer: Peer<RoleClient>,
     /// Shared [`ToolInfo`] definitions for every listed MCP tool, keyed by tool name.
     pub(crate) catalog: BTreeMap<String, Arc<ToolInfo>>,
+}
+
+impl Ready {
+    pub(crate) fn mark_used(&self) {
+        self.used.store(true, Ordering::Release);
+    }
+
+    fn stale(&self) -> bool {
+        self.used.load(Ordering::Acquire)
+            && self.expires.is_some_and(|expiry| Instant::now() >= expiry)
+    }
 }
 
 /// A server's connection: a watch on the connection task's state, and the
@@ -106,6 +120,27 @@ pub(crate) struct Server {
     pub(crate) state: watch::Receiver<State>,
     pub(crate) identity: String,
     pub(crate) connection: Option<JoinHandle<()>>,
+}
+
+impl Server {
+    /// Ask the connection task for a new generation. Every waiter on the
+    /// same stale listing shares one notification and one replacement.
+    pub(crate) async fn prepare(&self, required: bool) {
+        let mut rx = self.state.clone();
+        let refreshing = match &*rx.borrow_and_update() {
+            State::Ready(ready) if ready.stale() => {
+                ready.refresh.notify_one();
+                true
+            }
+            _ => false,
+        };
+        if required {
+            if refreshing && rx.changed().await.is_err() {
+                return;
+            }
+            let _ = rx.wait_for(|state| !state.pending()).await;
+        }
+    }
 }
 
 impl Drop for Server {
@@ -460,18 +495,28 @@ impl ListingBudget {
 
 async fn list_ready(
     namespace: &str,
-    service: &RunningService<RoleClient, ClientConfig>,
+    peer: &Peer<RoleClient>,
     session: Arc<Session>,
 ) -> Result<Ready, String> {
     let mut catalog = BTreeMap::new();
     let mut cursor = None;
     let mut seen = HashSet::new();
     let mut budget = ListingBudget::default();
+    let modern = peer
+        .peer_info()
+        .is_some_and(|p| !p.protocol_version.has_initialize());
+    let mut expires: Option<Instant> = None;
     for _ in 0..MAX_TOOL_PAGES {
-        let result = service
+        let result = peer
             .list_tools(Some(PaginatedRequestParams::default().with_cursor(cursor)))
             .await
             .map_err(|e| format!("listing MCP tools failed: {}", service_cause(&e)))?;
+        // A snapshot is only as fresh as its earliest expiring page. Older
+        // servers predate cache hints and keep their connection lifetime.
+        if let Some(ms) = result.ttl_ms.or(modern.then_some(0)) {
+            let expiry = Instant::now() + Duration::from_millis(ms.min(86_400_000));
+            expires = Some(expires.map_or(expiry, |old| old.min(expiry)));
+        }
         for tool in result.tools {
             let info = mcp_tool_info(namespace, tool);
             budget.accept(&info)?;
@@ -482,8 +527,11 @@ async fn list_ready(
         let Some(next) = result.next_cursor else {
             return Ok(Ready {
                 catalog,
-                peer: service.peer().clone(),
+                peer: peer.clone(),
                 session,
+                refresh: Arc::default(),
+                expires,
+                used: AtomicBool::new(false),
             });
         };
         if !seen.insert(next.clone()) {
@@ -492,6 +540,35 @@ async fn list_ready(
         cursor = Some(next);
     }
     Err("too many MCP tool pages".into())
+}
+
+/// Publish only complete listings. A failed refresh makes this server
+/// unavailable for new calls without cancelling work already in flight.
+async fn maintain_catalog(
+    server: &str,
+    mut ready: Ready,
+    state: &watch::Sender<State>,
+    deadline: Duration,
+) {
+    let peer = ready.peer.clone();
+    let session = ready.session.clone();
+    loop {
+        let refresh = ready.refresh.clone();
+        state.send_replace(State::Ready(ready));
+        refresh.notified().await;
+        let mut failures = 0;
+        ready = loop {
+            let listing = list_ready(server, &peer, session.clone());
+            let reason = match tokio::time::timeout(deadline, listing).await {
+                Ok(Ok(next)) => break next,
+                Ok(Err(error)) => error,
+                Err(_) => "MCP tool list refresh timed out".to_owned(),
+            };
+            state.send_replace(State::Failed(reason));
+            tokio::time::sleep(retry_delay(failures)).await;
+            failures = failures.saturating_add(1);
+        };
+    }
 }
 
 /// Connects to `entry`, the server named `server` in the configuration,
@@ -567,14 +644,20 @@ pub(crate) async fn run(
             }
             .map_err(|e| format!("the MCP handshake failed: {}", handshake_cause(&e)))?;
             guard.disarm();
-            let ready = list_ready(&server, &service, session.clone()).await?;
+            // A failed refresh must not silently republish expired definitions.
+            let cache = service
+                .response_cache_config()
+                .await
+                .with_serve_stale_on_error(false);
+            service.set_response_cache_config(cache).await;
+            let ready = list_ready(&server, service.peer(), session.clone()).await?;
             Ok::<_, String>((service, ready))
         };
         let reason = match tokio::time::timeout(deadline, start).await {
             Ok(Ok((service, ready))) => {
-                state.send_replace(State::Ready(ready));
                 failures = 0;
                 tokio::select! {
+                    _ = maintain_catalog(&server, ready, &state, deadline) => unreachable!(),
                     _ = service.waiting() => "MCP connection closed".to_owned(),
                     _ = session.reconnect.notified() => {
                         state.send_replace(State::Starting);
