@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
@@ -62,10 +63,35 @@ pub(crate) enum State {
     Failed(String),
 }
 
-/// A connected server: the peer calls go through, the tools it listed, and
-/// pre-serialized listing views built off the Harness effect loop.
+impl State {
+    pub(crate) fn pending(&self) -> bool {
+        match self {
+            Self::Starting => true,
+            Self::Ready(ready) => ready.session.expired.load(Ordering::Acquire),
+            Self::Failed(_) => false,
+        }
+    }
+}
+
+/// A separate signal for each connection so late responses cannot retire its replacement.
+#[derive(Debug, Default)]
+struct Session {
+    expired: AtomicBool,
+    reconnect: Notify,
+}
+
+impl Session {
+    fn expire(&self) {
+        // Dispatch can run before the connection task next polls its notification.
+        self.expired.store(true, Ordering::Release);
+        self.reconnect.notify_one();
+    }
+}
+
+/// A connected peer and its last complete tool listing.
 #[derive(Debug)]
 pub(crate) struct Ready {
+    session: Arc<Session>,
     pub(crate) peer: Peer<RoleClient>,
     /// Shared [`ToolInfo`] definitions for every listed MCP tool, keyed by tool name.
     pub(crate) catalog: BTreeMap<String, Arc<ToolInfo>>,
@@ -148,7 +174,7 @@ fn scrub_error(error: StreamableHttpError<reqwest::Error>) -> StreamableHttpErro
 struct HttpClient {
     inner: reqwest::Client,
     startup: watch::Receiver<StartupGate>,
-    expired: Arc<Notify>,
+    session: Arc<Session>,
 }
 
 impl HttpClient {
@@ -171,7 +197,7 @@ impl HttpClient {
         };
         if matches!(result, Err(StreamableHttpError::SessionExpired)) {
             // Reconnect for future calls. The failed request still gets its error.
-            self.expired.notify_one();
+            self.session.expire();
         }
         result
     }
@@ -435,6 +461,7 @@ impl ListingBudget {
 async fn list_ready(
     namespace: &str,
     service: &RunningService<RoleClient, ClientConfig>,
+    session: Arc<Session>,
 ) -> Result<Ready, String> {
     let mut catalog = BTreeMap::new();
     let mut cursor = None;
@@ -456,6 +483,7 @@ async fn list_ready(
             return Ok(Ready {
                 catalog,
                 peer: service.peer().clone(),
+                session,
             });
         };
         if !seen.insert(next.clone()) {
@@ -494,8 +522,7 @@ pub(crate) async fn run(
     loop {
         let (gate_tx, gate_rx) = watch::channel(StartupGate::Active);
         let guard = StartupGuard(Some(gate_tx));
-        // A late response from an old session must not retire its replacement.
-        let expired = Arc::new(Notify::new());
+        let session = Arc::new(Session::default());
         // The headers go through the config, never a caller-built client, and
         // never `auth_header`, which adds `Bearer` itself and would double the
         // one an `Authorization` value already holds.
@@ -521,7 +548,7 @@ pub(crate) async fn run(
                                 HttpClient {
                                     inner: client.clone(),
                                     startup: gate_rx,
-                                    expired: expired.clone(),
+                                    session: session.clone(),
                                 },
                                 StreamableHttpClientTransportConfig::with_uri(remote.url.clone())
                                     // Session recovery would repeat the original tools/call.
@@ -540,7 +567,7 @@ pub(crate) async fn run(
             }
             .map_err(|e| format!("the MCP handshake failed: {}", handshake_cause(&e)))?;
             guard.disarm();
-            let ready = list_ready(&server, &service).await?;
+            let ready = list_ready(&server, &service, session.clone()).await?;
             Ok::<_, String>((service, ready))
         };
         let reason = match tokio::time::timeout(deadline, start).await {
@@ -549,7 +576,7 @@ pub(crate) async fn run(
                 failures = 0;
                 tokio::select! {
                     _ = service.waiting() => "MCP connection closed".to_owned(),
-                    _ = expired.notified() => {
+                    _ = session.reconnect.notified() => {
                         state.send_replace(State::Starting);
                         tokio::time::sleep(retry_delay(0)).await;
                         continue;
@@ -832,7 +859,7 @@ mod tests {
         let client = HttpClient {
             inner: reqwest::Client::builder().no_proxy().build().unwrap(),
             startup,
-            expired: Arc::default(),
+            session: Arc::default(),
         };
         let message = serde_json::from_value(serde_json::json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/list"

@@ -92,19 +92,12 @@ class Handler(BaseHTTPRequestHandler):
                 "type": "function_call", "id": "f1", "call_id": "one",
                 "name": "mcp_remote__greet", "arguments": "{}",
             }
-        elif self.server.expire_session and len(self.server.rounds) == 2:
-            # Hold the next model decision until the client has listed the new session.
-            self.server.refreshed.wait(timeout=5)
-            output = {
-                "type": "function_call", "id": "f2", "call_id": "two",
-                "name": "mcp_remote__other", "arguments": "{}",
-            }
         elif len(self.server.rounds) == 2:
             output = {
                 "type": "function_call", "id": "f2", "call_id": "two",
                 "name": "GetDynamicTools", "arguments": '{"toolName":"mcp_demo__other"}',
             }
-        elif len(self.server.rounds) == 3 and not self.server.expire_session:
+        elif len(self.server.rounds) == 3:
             output = {
                 "type": "function_call", "id": "f3", "call_id": "three",
                 "name": "CallDynamicTool", "arguments": '{"toolName":"mcp_demo__other","arguments":{}}',
@@ -162,8 +155,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
-        if request["method"] == "tools/list" and self.headers.get("Mcp-Session-Id") == "session-2":
-            self.server.refreshed.set()
 
 
 @contextmanager
@@ -180,7 +171,6 @@ def http_server(lifecycle="modern"):
         server.offered_versions = []
         server.sessions = []
         server.calls = []
-        server.refreshed = threading.Event()
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
@@ -451,9 +441,10 @@ return messages[#messages].content
                 self.assertEqual(server.methods.count(method), 1)
 
     def test_session_expiry_recovers_for_a_different_call(self):
-        prompt = PROMPT.split("return tools.call")[0] + """messages:user("Greet")
-models.loop()
-return messages[#messages].content
+        prompt = PROMPT.split("tools.offer_dynamic")[0] + """\
+local ok = pcall(tools.call, "mcp/remote__greet", {})
+assert(not ok)
+return tools.call("mcp/remote__other")
 ```
 """
         (self.workspace / "client.md").write_text(prompt, encoding="utf8")
@@ -461,13 +452,11 @@ return messages[#messages].content
             server.legacy_version = "2025-11-25"
             server.expire_session = True
             self.configure(server)
-            self.env.update(OPENAI_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1",
-                            RUNVIL_MODEL="openai-responses/gpt-5.4-mini")
-            self.invoke("--workspace", "prompts", "client.md", "--plugin", LIB)
+            result = self.invoke("--workspace", "prompts", "client.md", "--plugin", LIB)
             self.assertEqual(server.calls, ["greet", "other"])
             self.assertEqual(server.sessions, ["session-1", "session-2"])
-            self.assertTrue(server.refreshed.is_set())
-            self.assertIn("hello from http", json.dumps(server.rounds[-1]["input"]))
+            self.assertEqual(server.methods.count("tools/list"), 2)
+            self.assertIn("hello from http", result)
 
     def test_host_selection(self):
         with http_server() as server:

@@ -89,4 +89,4 @@ Each run freezes its tool names, schemas and routes. Offline replay restores tha
 
 The client allows 5 minutes for a dispatched call. On timeout or cancellation it stops waiting and requests cancellation when possible. Cancellation cannot undo work the server already completed.
 
-If a legacy HTTP session expires, the current call fails. The client reconnects and checks the new tool list for future calls. It never resubmits the failed call. A lost response can leave the outcome unknown, so check the remote state before repeating a write.
+If a legacy HTTP session expires, the current call fails. A subsequent call waits for the client to reconnect and check the replacement tool list. The client never resubmits the failed call. A lost response can leave the outcome unknown, so check the remote state before repeating a write.

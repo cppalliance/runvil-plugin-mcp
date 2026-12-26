@@ -320,7 +320,7 @@ impl Access {
                 .map(|s| {
                     let mut rx = s.state.clone();
                     async move {
-                        let _ = rx.wait_for(|v| !matches!(v, State::Starting)).await;
+                        let _ = rx.wait_for(|v| !v.pending()).await;
                     }
                 });
             futures_util::future::join_all(waits).await;
@@ -333,12 +333,12 @@ impl Access {
             };
             let value = server.state.borrow();
             let ready = match &*value {
-                State::Ready(ready) => ready,
+                State::Ready(ready) if !value.pending() => ready,
                 State::Failed(reason) => {
                     failed.push(format!("{namespace}: {reason}"));
                     continue;
                 }
-                State::Starting => continue,
+                State::Starting | State::Ready(_) => continue,
             };
             for original in ready.catalog.values() {
                 catalog.insert(namespace, &server.identity, (**original).clone())?;
@@ -468,13 +468,15 @@ impl Pack for Catalog {
             {
                 return Err(unavailable());
             }
-            if matches!(*server.state.borrow(), State::Starting) {
-                server.start.notify_one();
-                let mut state = server.state.clone();
-                let _ = state.wait_for(|v| !matches!(v, State::Starting)).await;
-            }
             let peer = {
-                let state = server.state.borrow();
+                let mut rx = server.state.clone();
+                if matches!(*rx.borrow(), State::Starting) {
+                    server.start.notify_one();
+                }
+                let state = rx
+                    .wait_for(|state| !state.pending())
+                    .await
+                    .map_err(|_| unavailable())?;
                 let State::Ready(ready) = &*state else {
                     return Err(unavailable());
                 };
