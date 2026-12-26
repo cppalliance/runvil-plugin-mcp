@@ -331,11 +331,17 @@ impl StreamableHttpClient for HttpClient {
     }
 }
 
+const AUTH_REQUIRED: &str = "check the MCP server credentials and granted permissions";
+
 /// Says what went wrong in the handshake from the error's kind alone: rmcp's
 /// `Display` text for a transport failure carries the request URL, which may
 /// hold an `${env:NAME}` value.
 fn handshake_cause(error: &ClientInitializeError) -> String {
+    if error.auth_challenge().is_some() {
+        return AUTH_REQUIRED.to_owned();
+    }
     match error {
+        ClientInitializeError::LegacyFallbackFailed { fallback, .. } => handshake_cause(fallback),
         ClientInitializeError::TransportError { context, .. } => {
             format!("the transport failed while {context}")
         }
@@ -347,7 +353,7 @@ fn handshake_cause(error: &ClientInitializeError) -> String {
             "the server and this client share no protocol version".to_owned()
         }
         ClientInitializeError::Cancelled => "the handshake was canceled".to_owned(),
-        _ => "the server's answer was not a valid initialize result".to_owned(),
+        _ => "the server returned an invalid discovery or initialization result".to_owned(),
     }
 }
 
@@ -567,8 +573,27 @@ pub(crate) async fn run(
 /// text for a transport failure carries the request URL, and an entry's URL
 /// may hold an `${env:NAME}` value, so that text never reaches a reason.
 fn service_cause(error: &ServiceError) -> &'static str {
+    use rmcp::model::ErrorCode as Rpc;
+    if error.auth_challenge().is_some() {
+        return AUTH_REQUIRED;
+    }
     match error {
-        ServiceError::McpError(_) => "the server answered with an error",
+        // Remote messages and error data may contain arguments or credentials.
+        ServiceError::McpError(error) => match error.code {
+            Rpc::INVALID_PARAMS => "the server rejected the request parameters",
+            Rpc::METHOD_NOT_FOUND => "the server does not support this method",
+            Rpc::UNSUPPORTED_PROTOCOL_VERSION => "the server rejected the MCP protocol version",
+            Rpc::MISSING_REQUIRED_CLIENT_CAPABILITY => {
+                "the server requires an unsupported client capability"
+            }
+            Rpc::HEADER_MISMATCH => "the MCP headers did not match the request",
+            Rpc::INTERNAL_ERROR => "the server reported an internal error",
+            _ => "the server answered with an error",
+        },
+        ServiceError::ResponseTooLarge { .. } => {
+            "the server response exceeded the transport size limit"
+        }
+        ServiceError::ResponseDecode { .. } => "the server returned an invalid response",
         ServiceError::TransportSend(_) => "the request could not be sent to the server",
         ServiceError::TransportClosed => "the connection to the server closed",
         ServiceError::UnexpectedResponse => "the server answered with an unexpected response type",
@@ -578,11 +603,17 @@ fn service_cause(error: &ServiceError) -> &'static str {
     }
 }
 
-/// Maps a transport-level failure to a tool error, with the code that says
-/// whether retrying could help.
+/// Distinguish correctable arguments from server refusals and transport failures.
 fn make_service_error(error: &ServiceError) -> Error {
     let code = match error {
-        ServiceError::McpError(_) | ServiceError::UnexpectedResponse => ErrorCode::Backend,
+        ServiceError::McpError(e) if e.code == rmcp::model::ErrorCode::INVALID_PARAMS => {
+            ErrorCode::InvalidArguments
+        }
+        ServiceError::McpError(_)
+        | ServiceError::ResponseDecode { .. }
+        | ServiceError::ResponseTooLarge { .. }
+        | ServiceError::UnexpectedResponse => ErrorCode::Backend,
+        _ if error.auth_challenge().is_some() => ErrorCode::Backend,
         _ => ErrorCode::Transport,
     };
     let text = match error {
@@ -590,7 +621,6 @@ fn make_service_error(error: &ServiceError) -> Error {
             "the MCP call did not finish within {} seconds",
             timeout.as_secs()
         ),
-        ServiceError::McpError(_) => "the MCP server refused the call".to_owned(),
         other => format!("the MCP call failed: {}", service_cause(other)),
     };
     Error::new(code, text)
@@ -749,6 +779,41 @@ pub(crate) async fn call(
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn protocol_errors_report_the_category_without_remote_details() {
+        use rmcp::model::{ErrorCode as Rpc, ErrorData};
+        for (code, kind, detail) in [
+            (
+                Rpc::INVALID_PARAMS,
+                ErrorCode::InvalidArguments,
+                "parameters",
+            ),
+            (Rpc::METHOD_NOT_FOUND, ErrorCode::Backend, "method"),
+            (
+                Rpc::MISSING_REQUIRED_CLIENT_CAPABILITY,
+                ErrorCode::Backend,
+                "capability",
+            ),
+            (
+                Rpc::UNSUPPORTED_PROTOCOL_VERSION,
+                ErrorCode::Backend,
+                "protocol version",
+            ),
+            (Rpc::HEADER_MISMATCH, ErrorCode::Backend, "headers"),
+            (Rpc::INTERNAL_ERROR, ErrorCode::Backend, "internal error"),
+        ] {
+            let rpc = ErrorData::new(
+                code,
+                "fixture-secret",
+                Some(serde_json::json!({"key":"fixture-secret"})),
+            );
+            let error = output(Err(ServiceError::McpError(rpc))).unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert!(error.message().contains(detail));
+            assert!(!error.message().contains("fixture-secret"));
+        }
+    }
 
     #[tokio::test]
     async fn guarded_posts_honor_the_transport_json_limit() {

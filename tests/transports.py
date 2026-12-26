@@ -136,6 +136,12 @@ class Handler(BaseHTTPRequestHandler):
         self.server.mcp_headers.append({
             k.lower(): v for k, v in self.headers.items() if k.lower().startswith("mcp-")
         })
+        if request["method"] == self.server.challenge_method:
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Bearer realm="fixture-private-realm"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         response = reply(request, "http", "legacy" if self.server.legacy_version else self.server.lifecycle)
         if self.server.legacy_version:
             if request["method"] == "initialize":
@@ -167,6 +173,7 @@ def http_server(lifecycle="modern"):
         server.methods = []
         server.requests = []
         server.mcp_headers = []
+        server.challenge_method = None
         server.rounds = []
         server.legacy_version = None
         server.expire_session = False
@@ -409,6 +416,21 @@ return messages[#messages].content
 
     def test_expired_session_does_not_repeat_a_call(self):
         self.exercise_http_session("2025-11-25", expire=True)
+
+    def test_authorization_challenge_does_not_expose_the_realm(self):
+        (self.workspace / "runvil.toml").write_text(
+            '[mcp]\nservers = ["remote"]\n', encoding="utf8",
+        )
+        prompt = PROMPT.split("tools.offer_dynamic")[0] + 'return tools.call("mcp/remote__greet")\n```\n'
+        (self.workspace / "client.md").write_text(prompt, encoding="utf8")
+        for method in ("server/discover", "tools/list", "tools/call"):
+            with self.subTest(method=method), http_server() as server:
+                server.challenge_method = method
+                self.configure(server)
+                error = self.invoke("--workspace", "prompts", "client.md", "--plugin", LIB, success=False)
+                self.assertIn("credentials and granted permissions", error)
+                self.assertNotIn("fixture-private-realm", error)
+                self.assertEqual(server.methods.count(method), 1)
 
     def test_session_expiry_recovers_for_a_different_call(self):
         prompt = PROMPT.split("return tools.call")[0] + """messages:user("Greet")
