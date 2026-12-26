@@ -12,4 +12,8 @@ The transport and result conversion code builds on the original Rust client in `
 
 ## Verification
 
+Run linked-mode Cargo checks before building the exported library, or give them a separate target directory. A build with the export feature disabled can replace the shared library that the Python suite loads.
+
+The fixtures exercise 2024-11-05 over stdio, the March, June and November 2025 revisions over HTTP, and 2026-07-28 over both transports. The current checkout supplies the exported library. The linked client comes from the revision in the Agent build.
+
 Run `cargo test --locked` for catalog, restore and configuration tests. Build this checkout and the sibling `runvil-agent` checkout with `cargo build --locked`. Run `python tests/transports.py -v` here to exercise the linked client and the exported library against local stdio and Streamable HTTP servers. The tests use a loopback model fixture to inspect static offers and dynamic discovery. They record real tool calls, stop the servers and replay without credentials. No external services are needed.

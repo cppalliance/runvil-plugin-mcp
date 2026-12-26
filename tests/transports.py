@@ -12,6 +12,10 @@ import threading
 import unittest
 
 
+MODERN = "2026-07-28"
+LEGACY = "2025-11-25"
+
+
 def reply(request, transport, lifecycle="modern"):
     if "id" not in request:
         return None
@@ -25,14 +29,15 @@ def reply(request, transport, lifecycle="modern"):
             }
         result = {
             "resultType": "complete",
-            "supportedVersions": ["2026-07-28"],
+            "supportedVersions": [MODERN],
             "capabilities": {"tools": {}},
             "ttlMs": 0,
             "cacheScope": "private",
         }
     elif method == "initialize":
         result = {
-            "protocolVersion": request["params"]["protocolVersion"],
+            # An older implementation selects its own supported revision.
+            "protocolVersion": "2024-11-05" if transport == "stdio" else LEGACY,
             "capabilities": {"tools": {}},
             "serverInfo": {"name": transport, "version": "1"},
         }
@@ -51,6 +56,10 @@ def reply(request, transport, lifecycle="modern"):
         result = {"content": [{"type": "text", "text": f"hello from {transport}"}]}
     else:
         result = {}
+    if lifecycle == "modern":
+        result["resultType"] = "complete"
+        if method == "tools/list":
+            result.update(ttlMs=0, cacheScope="private")
     return {"jsonrpc": "2.0", "id": request["id"], "result": result}
 
 
@@ -61,8 +70,8 @@ def serve_stdio(lifecycle="modern"):
         log.write("start\n")
     for line in sys.stdin:
         request = json.loads(line)
-        with open("stdio-methods.txt", "a", encoding="ascii") as log:
-            log.write(request["method"] + "\n")
+        with open("stdio-requests.jsonl", "a", encoding="ascii") as log:
+            log.write(json.dumps(request) + "\n")
         response = reply(request, "stdio", lifecycle)
         if response:
             print(json.dumps(response), flush=True)
@@ -123,12 +132,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.methods.append(request["method"])
-        response = reply(request, "http", self.server.lifecycle)
+        self.server.requests.append(request)
+        self.server.mcp_headers.append({
+            k.lower(): v for k, v in self.headers.items() if k.lower().startswith("mcp-")
+        })
+        response = reply(request, "http", "legacy" if self.server.legacy_version else self.server.lifecycle)
         if self.server.legacy_version:
-            if request["method"] == "server/discover":
-                response = {"jsonrpc": "2.0", "id": request["id"],
-                            "error": {"code": -32601, "message": "Method not found"}}
-            elif request["method"] == "initialize":
+            if request["method"] == "initialize":
                 self.server.offered_versions.append(request["params"]["protocolVersion"])
                 response["result"]["protocolVersion"] = self.server.legacy_version
             elif request["method"] == "tools/call":
@@ -155,6 +165,8 @@ def http_server(lifecycle="modern"):
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.lifecycle = lifecycle
         server.methods = []
+        server.requests = []
+        server.mcp_headers = []
         server.rounds = []
         server.legacy_version = None
         server.expire_session = False
@@ -236,6 +248,29 @@ class Transports(unittest.TestCase):
             },
         }}), encoding="utf8")
 
+    def check_protocol(self, requests, lifecycle):
+        methods = [request["method"] for request in requests]
+        if lifecycle == "legacy":
+            self.assertEqual(methods[:3], [
+                "server/discover", "initialize", "notifications/initialized",
+            ])
+            self.assertEqual(requests[1]["params"]["protocolVersion"], LEGACY)
+        else:
+            self.assertEqual(methods[0], "server/discover")
+            self.assertNotIn("initialize", methods)
+        self.assertEqual(methods.count("tools/list"), 1)
+        self.assertEqual(methods.count("tools/call"), 1)
+        for request in requests:
+            if "id" not in request:
+                continue
+            meta = request.get("params", {}).get("_meta", {})
+            if lifecycle == "modern" or request["method"] == "server/discover":
+                self.assertEqual(meta["io.modelcontextprotocol/protocolVersion"], MODERN)
+                self.assertEqual(meta["io.modelcontextprotocol/clientInfo"]["name"], "Runvil")
+                self.assertIsInstance(meta["io.modelcontextprotocol/clientCapabilities"], dict)
+            else:
+                self.assertNotIn("io.modelcontextprotocol/protocolVersion", meta)
+
     def exercise(self, *options, lifecycle="modern"):
         args = ["--workspace", "prompts", "--journal", "runs.db", *options]
         with http_server(lifecycle) as server:
@@ -243,22 +278,16 @@ class Transports(unittest.TestCase):
             text = self.invoke("client.md", *args)
             # Lua receives the server text verbatim. Trust is separate metadata.
             self.assertIn("hello from stdiohello from http", text.splitlines())
-            self.assertEqual(server.methods.count("tools/call"), 1)
-            stdio_methods = (self.root / "stdio-methods.txt").read_text().splitlines()
+            lines = (self.root / "stdio-requests.jsonl").read_text(encoding="ascii").splitlines()
+            self.check_protocol([json.loads(line) for line in lines], lifecycle)
+            self.check_protocol(server.requests, lifecycle)
             if lifecycle == "modern":
-                self.assertEqual(server.methods[0], "server/discover")
-                self.assertNotIn("initialize", server.methods)
-                self.assertEqual(stdio_methods[0], "server/discover")
-                self.assertNotIn("initialize", stdio_methods)
-            else:
-                self.assertEqual(
-                    server.methods[:3],
-                    ["server/discover", "initialize", "notifications/initialized"],
-                )
-                self.assertEqual(
-                    stdio_methods[:3],
-                    ["server/discover", "initialize", "notifications/initialized"],
-                )
+                for request, headers in zip(server.requests, server.mcp_headers, strict=True):
+                    self.assertEqual(headers["mcp-protocol-version"], MODERN)
+                    self.assertEqual(headers["mcp-method"], request["method"])
+                    self.assertNotIn("mcp-session-id", headers)
+                    if request["method"] == "tools/call":
+                        self.assertEqual(headers["mcp-name"], request["params"]["name"])
         self.config.write_text("unreadable as JSON", encoding="utf8")
         for flags in [[], ["--offline"]]:
             replay = self.invoke("replay", "1", *args, *flags)
@@ -276,6 +305,9 @@ class Transports(unittest.TestCase):
 
     def test_shared_library(self):
         self.exercise("--plugin", LIB, lifecycle="modern")
+
+    def test_shared_library_legacy(self):
+        self.exercise("--plugin", LIB, lifecycle="legacy")
 
     def test_lua_catalog_uses_original_names_and_replays_offline(self):
         prompt = PROMPT.split("tools.offer_dynamic")[0] + """\
@@ -363,12 +395,17 @@ return messages[#messages].content
             output = self.invoke("--workspace", "prompts", "client.md", "--plugin", LIB,
                                  success=not expire)
             self.assertEqual(server.sessions, ["session-1"])
-            self.assertEqual(server.offered_versions, ["2025-11-25"])
+            self.assertEqual(server.offered_versions, [LEGACY])
+            if version >= "2025-06-18":
+                for method, headers in zip(server.methods, server.mcp_headers, strict=True):
+                    if method in ("tools/list", "tools/call"):
+                        self.assertEqual(headers["mcp-protocol-version"], version)
             if not expire:
                 self.assertIn("hello from http", output)
 
     def test_older_http_server_selects_its_own_revision(self):
         self.exercise_http_session("2025-03-26")
+        self.exercise_http_session("2025-06-18")
 
     def test_expired_session_does_not_repeat_a_call(self):
         self.exercise_http_session("2025-11-25", expire=True)
