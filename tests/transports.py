@@ -306,6 +306,7 @@ return tools.call(greet, {})
             self.assertIn("hello from http", self.invoke("client.md", *args))
             self.assertEqual(server.methods.count("tools/list"), 1)
             self.assertEqual(server.methods.count("tools/call"), 1)
+            self.assertFalse((self.root / "starts.txt").exists())
         self.config.unlink()
         self.assertIn("hello from http", self.invoke("replay", "1", *args, "--offline"))
 
@@ -386,6 +387,18 @@ return messages[#messages].content
             error = self.invoke("--workspace", "prompts", "client.md", success=False)
             self.assertIn("unknown or unavailable MCP namespace or tool", error)
             self.assertNotIn("tools/call", server.methods)
+
+    def test_unselected_http_server_never_connects(self):
+        with http_server() as server:
+            self.configure(server)
+            (self.workspace / "runvil.toml").write_text(
+                '[mcp]\nservers = ["demo"]\n', encoding="utf8",
+            )
+            prompt = PROMPT.split("tools.offer_dynamic")[0] + 'return tools.call("mcp/demo__greet")\n```\n'
+            (self.workspace / "client.md").write_text(prompt, encoding="utf8")
+            output = self.invoke("--workspace", "prompts", "client.md", "--plugin", LIB)
+            self.assertIn("hello from stdio", output)
+            self.assertEqual(server.methods, [])
 
 
 if __name__ == "__main__":

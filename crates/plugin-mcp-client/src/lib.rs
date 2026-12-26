@@ -42,9 +42,11 @@ pub struct Mcp {
     )>,
 }
 
+#[derive(Default)]
 struct Servers {
     connections: BTreeMap<String, Server>,
-    runtime: Handle,
+    runtime: Option<Handle>,
+    deferred: bool,
 }
 
 impl Drop for Mcp {
@@ -88,6 +90,13 @@ impl Plugin for Mcp {
         };
         if entries.len().saturating_add(resolved_entries.len()) > MAX_SERVERS {
             return Err(Refusal::new("too many MCP servers"));
+        }
+        if entries.is_empty() && resolved_entries.is_empty() {
+            // Offline replay needs the recorded catalog, not an I/O runtime.
+            return Ok(Self {
+                servers: Arc::default(),
+                thread: None,
+            });
         }
         let vars = entry::Vars {
             env: &|k| std::env::var(k).ok(),
@@ -147,9 +156,6 @@ impl Plugin for Mcp {
         for (name, result) in parsed {
             let (tx, state) = watch::channel(State::Starting);
             let start = Arc::new(tokio::sync::Notify::new());
-            if !deferred {
-                start.notify_one();
-            }
             let (identity, connection) = match result {
                 Ok(dest) => {
                     let gate = start.clone();
@@ -179,7 +185,8 @@ impl Plugin for Mcp {
         Ok(Self {
             servers: Arc::new(Servers {
                 connections,
-                runtime: handle,
+                runtime: Some(handle),
+                deferred,
             }),
             thread: Some((stop, thread)),
         })
@@ -220,6 +227,11 @@ struct Access {
 }
 impl PluginHost for Access {
     fn begin_run(&self) -> Result<Box<dyn PluginRun>, Refusal> {
+        // Agent can attach a default Host before choosing a workspace. Only
+        // the Host that runs should warm connections for its optional Pack.
+        if !self.servers.deferred {
+            self.start_selected();
+        }
         Ok(Box::new(self.clone()))
     }
 }
@@ -298,15 +310,19 @@ impl RunCatalog {
 }
 
 impl Access {
-    async fn snapshot(&self, required: bool) -> Result<Routes, Refusal> {
-        // Restoring a catalog never calls snapshot. A live fork with no
-        // recorded catalog starts only the connections selected by this Host.
+    fn start_selected(&self) {
         for server in self
             .allowed
             .iter()
             .filter_map(|k| self.servers.connections.get(k))
         {
             server.start.notify_one();
+        }
+    }
+
+    async fn snapshot(&self, required: bool) -> Result<Routes, Refusal> {
+        if self.servers.deferred {
+            self.start_selected();
         }
         if required {
             let waits = self
@@ -486,7 +502,13 @@ impl Pack for Catalog {
                     "expected a JSON argument object",
                 )
             })?;
-            server::call(&self.access.servers.runtime, peer, route.name.clone(), args)
+            let runtime = self
+                .access
+                .servers
+                .runtime
+                .as_ref()
+                .ok_or_else(unavailable)?;
+            server::call(runtime, peer, route.name.clone(), args)
                 .await
                 .map(ToolOutput::untrusted)
         })

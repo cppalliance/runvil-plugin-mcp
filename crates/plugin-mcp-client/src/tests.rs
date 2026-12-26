@@ -48,6 +48,8 @@ fn names_are_stable_disjoint_and_fit_the_wire_budget() {
 #[test]
 fn playback_preserves_explicit_empty_selection_and_rejects_tampered_routes() {
     let plugin = Mcp::load().unwrap();
+    assert!(plugin.thread.is_none());
+    assert!(plugin.servers.runtime.is_none());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
@@ -169,6 +171,38 @@ fn restoring_a_live_continuation_does_not_start_the_server() {
     assert_eq!(
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[tokio::test]
+async fn later_hosts_can_start_previously_unselected_servers() {
+    use tokio::{
+        net::TcpListener,
+        time::{Duration, timeout},
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let config = json!({"mcpResolvedServers":{"demo":{"url":url}}});
+    let plugin = Mcp::load_with(&config.to_string()).unwrap();
+    assert!(plugin.attach_with(r#"{"servers":["unknown"]}"#).is_err());
+    let default_host = plugin.attach_host().unwrap().unwrap();
+    let _empty = catalog_for(&plugin, r#"{"servers":[]}"#);
+    assert!(
+        timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
+    let _selected = catalog_for(&plugin, r#"{"servers":["demo"]}"#);
+    let _active = timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let _all = default_host.begin_run().unwrap();
+    assert!(
+        timeout(Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
     );
 }
 
