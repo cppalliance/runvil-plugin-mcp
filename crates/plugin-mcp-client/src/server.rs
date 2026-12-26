@@ -5,21 +5,20 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt as _;
 use reqwest::header::{HeaderName, HeaderValue};
-use rmcp::ServiceError;
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CallToolResult, CancelledNotificationParam,
     ClientCapabilities, ClientConfig, ClientJsonRpcMessage, ClientRequest, ContentBlock,
     Implementation, JsonObject, PaginatedRequestParams, ProtocolVersion, RequestId,
-    ResourceContents, ServerResult,
+    ResourceContents, ServerNotification, ServerResult, SubscriptionFilter,
 };
 use rmcp::service::{
-    ClientInitializeError, ClientLifecycleMode, ClientServiceExt, Peer, PeerRequestOptions,
-    RoleClient,
+    ClientInitializeError, ClientLifecycleMode, ClientServiceExt, NotificationContext, Peer,
+    PeerRequestOptions, RoleClient,
 };
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::common::client_side_sse::BoxedSseResponse;
@@ -27,6 +26,7 @@ use rmcp::transport::streamable_http_client::{
     StreamableHttpClient, StreamableHttpClientTransportConfig, StreamableHttpError,
     StreamableHttpPostResponse, StreamableHttpResponseLimits,
 };
+use rmcp::{ClientHandler, ServiceError};
 use runvil_plugin_sdk::{ToolError as Error, ToolErrorKind as ErrorCode, ToolInfo};
 use serde_json::Value;
 use tokio::runtime::Handle;
@@ -78,6 +78,23 @@ impl State {
 struct Session {
     expired: AtomicBool,
     reconnect: Notify,
+    changes: AtomicUsize,
+}
+
+impl ClientHandler for Session {
+    fn get_info(&self) -> ClientConfig {
+        // Advertise only capabilities this headless client can service.
+        ClientConfig::new(
+            ClientCapabilities::default(),
+            Implementation::new("Runvil", env!("CARGO_PKG_VERSION")),
+        )
+        .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
+    }
+
+    async fn on_tool_list_changed(&self, _: NotificationContext<RoleClient>) {
+        // Legacy servers send this directly, without a subscription.
+        self.changes.fetch_add(1, Ordering::Release);
+    }
 }
 
 impl Session {
@@ -86,6 +103,36 @@ impl Session {
         self.expired.store(true, Ordering::Release);
         self.reconnect.notify_one();
     }
+
+    async fn listen(&self, peer: &Peer<RoleClient>, deadline: Duration) {
+        let Some(info) = peer.peer_info() else { return };
+        if info.protocol_version.has_initialize()
+            || info
+                .capabilities
+                .tools
+                .as_ref()
+                .and_then(|tools| tools.list_changed)
+                != Some(true)
+        {
+            return;
+        }
+        let filter = SubscriptionFilter::builder().tools_list_changed().build();
+        // An optional stream must not delay startup or prevent TTL refresh.
+        let Ok(Ok(mut stream)) = tokio::time::timeout(deadline, peer.listen(filter)).await else {
+            return;
+        };
+        if stream.acknowledged().tools_list_changed != Some(true) {
+            return;
+        }
+        while let Ok(Some(notification)) = stream.next().await {
+            if matches!(
+                notification,
+                ServerNotification::ToolListChangedNotification(_)
+            ) {
+                self.changes.fetch_add(1, Ordering::Release);
+            }
+        }
+    }
 }
 
 /// A connected peer and its last complete tool listing.
@@ -93,6 +140,7 @@ impl Session {
 pub(crate) struct Ready {
     session: Arc<Session>,
     refresh: Arc<Notify>,
+    generation: usize,
     expires: Option<Instant>,
     used: AtomicBool,
     pub(crate) peer: Peer<RoleClient>,
@@ -106,8 +154,9 @@ impl Ready {
     }
 
     fn stale(&self) -> bool {
-        self.used.load(Ordering::Acquire)
-            && self.expires.is_some_and(|expiry| Instant::now() >= expiry)
+        self.generation != self.session.changes.load(Ordering::Acquire)
+            || (self.used.load(Ordering::Acquire)
+                && self.expires.is_some_and(|expiry| Instant::now() >= expiry))
     }
 }
 
@@ -502,6 +551,8 @@ async fn list_ready(
     let mut cursor = None;
     let mut seen = HashSet::new();
     let mut budget = ListingBudget::default();
+    // A notification during pagination must also invalidate this generation.
+    let generation = session.changes.load(Ordering::Acquire);
     let modern = peer
         .peer_info()
         .is_some_and(|p| !p.protocol_version.has_initialize());
@@ -530,6 +581,7 @@ async fn list_ready(
                 peer: peer.clone(),
                 session,
                 refresh: Arc::default(),
+                generation,
                 expires,
                 used: AtomicBool::new(false),
             });
@@ -604,15 +656,7 @@ pub(crate) async fn run(
         // never `auth_header`, which adds `Bearer` itself and would double the
         // one an `Authorization` value already holds.
         let start = async {
-            // Declare no `capabilities`, because an optional extension such as
-            // `io.modelcontextprotocol/ui` would make GitHub's server answer with
-            // interactive forms that this Pack cannot show.
-            let config = ClientConfig::new(
-                ClientCapabilities::default(),
-                Implementation::new("Runvil", env!("CARGO_PKG_VERSION")),
-            )
-            // Discovery selects its own version. Only older peers use initialize.
-            .with_protocol_version(rmcp::model::ProtocolVersion::LATEST_WITH_INITIALIZE);
+            let config = session.clone();
             let lifecycle = ClientLifecycleMode::Auto {
                 preferred_versions: vec![ProtocolVersion::V_2026_07_28],
                 legacy_version: None,
@@ -656,8 +700,15 @@ pub(crate) async fn run(
         let reason = match tokio::time::timeout(deadline, start).await {
             Ok(Ok((service, ready))) => {
                 failures = 0;
+                let peer = ready.peer.clone();
+                let catalogs = async {
+                    tokio::join!(
+                        maintain_catalog(&server, ready, &state, deadline),
+                        session.listen(&peer, deadline)
+                    );
+                };
                 tokio::select! {
-                    _ = maintain_catalog(&server, ready, &state, deadline) => unreachable!(),
+                    _ = catalogs => unreachable!(),
                     _ = service.waiting() => "MCP connection closed".to_owned(),
                     _ = session.reconnect.notified() => {
                         state.send_replace(State::Starting);
@@ -888,7 +939,114 @@ pub(crate) async fn call(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
+
+    async fn request(io: &mut BufReader<DuplexStream>, method: &str) -> Value {
+        let mut line = String::new();
+        io.read_line(&mut line).await.unwrap();
+        let value: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["method"], method);
+        value
+    }
+
+    async fn write(io: &mut BufReader<DuplexStream>, message: Value) {
+        io.write_all(format!("{message}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn tool_changes_invalidate_cached_listings_in_both_protocol_eras() {
+        for modern in [false, true] {
+            tokio::time::timeout(Duration::from_secs(5), check_change(modern))
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn check_change(modern: bool) {
+        let (client, server) = tokio::io::duplex(16 * 1024);
+        let mut io = BufReader::new(server);
+        let session = Arc::new(Session::default());
+        let mode = if modern {
+            ClientLifecycleMode::Discover {
+                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            }
+        } else {
+            ClientLifecycleMode::Initialize
+        };
+        let handshake = async {
+            let req = request(
+                &mut io,
+                if modern {
+                    "server/discover"
+                } else {
+                    "initialize"
+                },
+            )
+            .await;
+            let mut result = if modern {
+                json!({"resultType":"complete","supportedVersions":["2026-07-28"],"ttlMs":60000,"cacheScope":"public"})
+            } else {
+                json!({"protocolVersion":"2025-11-25","serverInfo":{"name":"test","version":"1"}})
+            };
+            result["capabilities"] = json!({"tools":{"listChanged":true}});
+            write(
+                &mut io,
+                json!({"jsonrpc":"2.0","id":req["id"],"result":result}),
+            )
+            .await;
+            if !modern {
+                request(&mut io, "notifications/initialized").await;
+            }
+        };
+        let (service, ()) = tokio::join!(
+            session.clone().serve_with_lifecycle(client, mode),
+            handshake
+        );
+        let service = service.unwrap();
+        let answer = async |io: &mut BufReader<DuplexStream>, name: &str| {
+            let req = request(io, "tools/list").await;
+            write(
+                io,
+                json!({"jsonrpc":"2.0","id":req["id"],"result":{
+                    "resultType":"complete","ttlMs":60000,"cacheScope":"public",
+                    "tools":[{"name":name,"inputSchema":{"type":"object"}}]
+                }}),
+            )
+            .await;
+        };
+        let list = || list_ready("demo", service.peer(), session.clone());
+        let (old, ()) = tokio::join!(list(), answer(&mut io, "old"));
+        let old = old.unwrap();
+        old.mark_used();
+        assert!(!old.stale());
+        let check = async {
+            let mut params = json!({});
+            if modern {
+                let req = request(&mut io, "subscriptions/listen").await;
+                assert_eq!(
+                    req["params"]["notifications"],
+                    json!({"toolsListChanged":true})
+                );
+                params["_meta"] = json!({"io.modelcontextprotocol/subscriptionId":req["id"]});
+                write(&mut io, json!({"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged",
+                    "params":{"_meta":params["_meta"],"notifications":req["params"]["notifications"]}})).await;
+            }
+            write(&mut io, json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":params})).await;
+            while !old.stale() {
+                tokio::task::yield_now().await;
+            }
+            let (new, ()) = tokio::join!(list(), answer(&mut io, "new"));
+            assert!(new.unwrap().catalog.contains_key("new"));
+            assert!(old.catalog.contains_key("old"));
+        };
+        tokio::select! {
+            () = session.listen(service.peer(), STARTUP_DEADLINE), if modern => panic!("subscription ended"),
+            () = check => {}
+        }
+    }
 
     #[test]
     fn protocol_errors_report_the_category_without_remote_details() {
