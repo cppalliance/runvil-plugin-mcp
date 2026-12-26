@@ -193,16 +193,14 @@ class Transports(unittest.TestCase):
         with http_server() as server:
             self.configure(server)
             text = self.invoke("client.md", *args)
-            self.assertIn("hello from stdio", text)
-            self.assertIn("hello from http", text)
-            self.assertIn("untrusted_input_", text)
+            # Lua receives the server text verbatim. Trust is separate metadata.
+            self.assertIn("hello from stdiohello from http", text.splitlines())
             self.assertEqual(server.methods.count("tools/call"), 1)
             self.assertEqual(server.methods.count("initialize"), 1)
         self.config.write_text("unreadable as JSON", encoding="utf8")
         for flags in [[], ["--offline"]]:
             replay = self.invoke("replay", "1", *args, *flags)
-            self.assertIn("hello from stdio", replay)
-            self.assertIn("hello from http", replay)
+            self.assertIn("hello from stdiohello from http", replay.splitlines())
         self.assertEqual((self.root / "starts.txt").read_text(), "start\n")
         (self.workspace / "runvil.toml").write_text("[mcp]\nservers = []\n", encoding="utf8")
         error = self.invoke("replay", "1", *args, "--offline", success=False)
