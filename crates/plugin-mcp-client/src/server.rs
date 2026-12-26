@@ -19,7 +19,7 @@ use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::common::client_side_sse::BoxedSseResponse;
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClient, StreamableHttpClientTransportConfig, StreamableHttpError,
-    StreamableHttpPostResponse,
+    StreamableHttpPostResponse, StreamableHttpResponseLimits,
 };
 use rmcp::{ServiceError, ServiceExt};
 use runvil_plugin_sdk::{ToolError as Error, ToolErrorKind as ErrorCode, ToolInfo};
@@ -213,15 +213,15 @@ impl StreamableHttpClient for HttpClient {
         auth_header: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
-        self.run_guarded(self.inner.post_message(
+        self.post_message_with_response_limits(
             uri,
             message,
             session_id,
             auth_header,
             custom_headers,
-        ))
+            StreamableHttpResponseLimits::default(),
+        )
         .await
-        .map(|response| self.guard_post(response))
     }
 
     async fn post_message_with_max_sse_event_size(
@@ -233,13 +233,35 @@ impl StreamableHttpClient for HttpClient {
         custom_headers: HashMap<HeaderName, HeaderValue>,
         max_sse_event_size: usize,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
-        self.run_guarded(self.inner.post_message_with_max_sse_event_size(
+        let mut limits = StreamableHttpResponseLimits::default();
+        limits.max_sse_event_size = max_sse_event_size;
+        self.post_message_with_response_limits(
             uri,
             message,
             session_id,
             auth_header,
             custom_headers,
-            max_sse_event_size,
+            limits,
+        )
+        .await
+    }
+
+    async fn post_message_with_response_limits(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<HeaderName, HeaderValue>,
+        limits: StreamableHttpResponseLimits,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        self.run_guarded(self.inner.post_message_with_response_limits(
+            uri,
+            message,
+            session_id,
+            auth_header,
+            custom_headers,
+            limits,
         ))
         .await
         .map(|response| self.guard_post(response))
@@ -666,5 +688,52 @@ pub(crate) async fn call(
             ErrorCode::Transport,
             "the MCP call task did not finish",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn guarded_posts_honor_the_transport_json_limit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+        });
+        let (_guard, startup) = watch::channel(StartupGate::Active);
+        let client = HttpClient {
+            inner: reqwest::Client::builder().no_proxy().build().unwrap(),
+            startup,
+        };
+        let message = serde_json::from_value(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/list"
+        }))
+        .unwrap();
+        let mut limits = StreamableHttpResponseLimits::default();
+        limits.max_json_response_size = 1;
+        let result = client
+            .post_message_with_response_limits(
+                uri.into(),
+                message,
+                None,
+                None,
+                HashMap::new(),
+                limits,
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(StreamableHttpError::ResponseBodyTooLarge { max_size: 1 })
+        ));
+        server.await.unwrap();
     }
 }

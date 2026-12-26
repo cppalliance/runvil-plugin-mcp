@@ -64,7 +64,7 @@ pub(crate) struct Local {
 
 impl Local {
     pub(crate) fn launch(&self) -> Result<rmcp::transport::TokioChildProcess, String> {
-        use process_wrap::tokio::CommandWrap;
+        use rmcp::transport::child_process::process_wrap;
         let mut command = tokio::process::Command::new(&self.command);
         command
             .args(&self.args)
@@ -74,7 +74,7 @@ impl Local {
             .kill_on_drop(true);
         #[cfg(windows)]
         command.creation_flags(0x0800_0000);
-        let mut cmd = CommandWrap::from(command);
+        let mut cmd = process_wrap::tokio::CommandWrap::from(command);
         #[cfg(windows)]
         cmd.wrap(process_wrap::tokio::JobObject);
         #[cfg(unix)]
