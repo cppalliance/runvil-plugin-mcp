@@ -103,37 +103,26 @@ impl Plugin for Mcp {
             home: std::env::home_dir().map(|p| p.to_string_lossy().into_owned()),
         };
         let mut destinations = BTreeSet::new();
-        let mut names = BTreeSet::new();
-        let mut parsed = Vec::new();
-        for (name, config) in entries {
-            if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
-                return Err(Refusal::new("invalid MCP namespace"));
+        let mut parsed = BTreeMap::new();
+        for (source, configs) in [
+            (entry::Source::File(&vars), entries),
+            (entry::Source::Resolved, resolved_entries),
+        ] {
+            for (name, config) in configs {
+                if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
+                    return Err(Refusal::new("invalid MCP namespace"));
+                }
+                if parsed.contains_key(&name) {
+                    return Err(Refusal::new("duplicate MCP namespace"));
+                }
+                let result = entry::parse(&config, source).map(|dest| (dest.identity(), dest));
+                if let Ok((identity, _)) = &result
+                    && !destinations.insert(identity.clone())
+                {
+                    return Err(Refusal::new("configure each MCP destination only once"));
+                }
+                parsed.insert(name, result);
             }
-            if !names.insert(name.clone()) {
-                return Err(Refusal::new("duplicate MCP namespace"));
-            }
-            let result = entry::parse(&config, &vars);
-            if let Ok(server) = &result
-                && !destinations.insert(server.identity())
-            {
-                return Err(Refusal::new("configure each MCP destination only once"));
-            }
-            parsed.push((name, result));
-        }
-        for (name, config) in resolved_entries {
-            if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
-                return Err(Refusal::new("invalid MCP namespace"));
-            }
-            if !names.insert(name.clone()) {
-                return Err(Refusal::new("duplicate MCP namespace"));
-            }
-            let result = entry::parse_resolved(&config);
-            if let Ok(server) = &result
-                && !destinations.insert(server.identity())
-            {
-                return Err(Refusal::new("configure each MCP destination only once"));
-            }
-            parsed.push((name, result));
         }
         let runtime = Builder::new_multi_thread()
             .worker_threads(2)
@@ -157,18 +146,17 @@ impl Plugin for Mcp {
             let (tx, state) = watch::channel(State::Starting);
             let start = Arc::new(tokio::sync::Notify::new());
             let (identity, connection) = match result {
-                Ok(dest) => {
+                Ok((identity, dest)) => {
                     let gate = start.clone();
                     let namespace = name.clone();
-                    let identity = dest.identity();
                     let connection = handle.spawn(async move {
                         gate.notified().await;
                         server::run(namespace, dest, server::STARTUP_DEADLINE, tx).await;
                     });
                     (identity, Some(connection))
                 }
-                Err(_) => {
-                    tx.send_replace(State::Failed("invalid MCP configuration".into()));
+                Err(reason) => {
+                    tx.send_replace(State::Failed(reason.into()));
                     (String::new(), None)
                 }
             };

@@ -135,10 +135,12 @@ fn invalid_entry_is_isolated_and_an_extra_pack_does_not_wait_for_it() {
         .build()
         .unwrap();
     let required = catalog_for(&plugin, "{}");
-    assert!(
-        runtime
-            .block_on(required.prepare(Preparation::Required).unwrap())
-            .is_err()
+    let refusal = runtime
+        .block_on(required.prepare(Preparation::Required).unwrap())
+        .unwrap_err();
+    assert_eq!(
+        refusal.reason(),
+        "broken: MCP url must start with http:// or https://"
     );
     let extra = catalog_for(&plugin, "{}");
     assert_eq!(
@@ -213,6 +215,61 @@ fn a_destination_has_one_credential_identity() {
         "other":{"url":"https://example.test/","headers":{"Authorization":"two"}}
     }});
     assert!(Mcp::load_with(&config.to_string()).is_err());
+    for name in ["first", "other"] {
+        let mixed = json!({
+            "mcpServers":{"first":{"url":"https://example.test:443"}},
+            "mcpResolvedServers":{(name):{"url":"https://example.test/"}}
+        });
+        let error = Mcp::load_with(&mixed.to_string()).err().unwrap();
+        assert_eq!(
+            error.reason(),
+            if name == "first" {
+                "duplicate MCP namespace"
+            } else {
+                "configure each MCP destination only once"
+            }
+        );
+    }
+}
+
+#[test]
+fn only_file_configuration_expands_variables() {
+    let vars = entry::Vars {
+        env: &|_| Some("expanded".into()),
+        home: Some("home".into()),
+    };
+    let config = json!({"url":"https://example.test/mcp",
+        "headers":{"X-Test":"${env:NAME}/${userHome}"}});
+    for (source, expected) in [
+        (entry::Source::File(&vars), "expanded/home"),
+        (entry::Source::Resolved, "${env:NAME}/${userHome}"),
+    ] {
+        let entry::Destination::Remote(server) = entry::parse(&config, source).unwrap() else {
+            panic!()
+        };
+        let header = &server.headers[&reqwest::header::HeaderName::from_static("x-test")];
+        assert_eq!(header, expected);
+        assert!(header.is_sensitive());
+    }
+    let local = json!({"command":"python", "cwd":std::env::current_dir().unwrap()});
+    assert!(entry::parse(&local, entry::Source::Resolved).is_err());
+}
+
+#[test]
+fn required_server_reports_the_problem_without_echoing_configuration() {
+    let config = json!({"mcpResolvedServers":{"notes":{
+        "url":"https://example.test/?token=private",
+        "headers":{"private key":"private value"}
+    }}});
+    let plugin = Mcp::load_with(&config.to_string()).unwrap();
+    let pack = catalog_for(&plugin, "{}");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let error = runtime
+        .block_on(pack.prepare(Preparation::Required).unwrap())
+        .unwrap_err();
+    assert_eq!(error.reason(), "notes: invalid MCP header name");
 }
 
 #[test]
@@ -226,7 +283,7 @@ fn credentials_and_protocol_headers_stay_out_of_diagnostics() {
             "url":"https://example.test/mcp?token=fixture-secret",
             "headers":{"Authorization":"Bearer fixture-secret"}
         }),
-        &vars,
+        entry::Source::File(&vars),
     )
     .unwrap();
     let entry::Destination::Remote(remote) = parsed else {
@@ -235,12 +292,17 @@ fn credentials_and_protocol_headers_stay_out_of_diagnostics() {
     assert!(!format!("{remote:?}").contains("fixture-secret"));
     for invalid in [
         json!({"url":"https://example.test","headers":{"MCP-Session-Id":"fixture-secret"}}),
+        json!({"url":"https://example.test","headers":{"mCp-PaRaM-Key":"fixture-secret"}}),
+        json!({"url":"https://example.test","headers":{"X-Test":"a","x-test":"b"}}),
+        json!({"url":"https://example.test","headers":{"fixture-secret":"a\nb"}}),
         json!({"url":"https://example.test","command":"fixture-secret"}),
         json!({"url":"https://example.test","type":"sse"}),
         json!({"url":"https://user:fixture-secret@example.test"}),
         json!({"command":"test","args":[5]}),
     ] {
-        let error = entry::parse(&invalid, &vars).err().unwrap();
-        assert!(!error.contains("fixture-secret"));
+        for source in [entry::Source::File(&vars), entry::Source::Resolved] {
+            let error = entry::parse(&invalid, source).err().unwrap();
+            assert!(!error.contains("fixture-secret"));
+        }
     }
 }

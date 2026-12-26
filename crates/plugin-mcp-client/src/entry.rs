@@ -3,10 +3,13 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::path::PathBuf;
 
 use reqwest::header::{HeaderName, HeaderValue};
-type Error = String;
 use serde_json::{Map, Value};
+
+// These reasons reach the Host. Keep credentials, paths and caller-supplied keys out.
+type Error = &'static str;
 
 /// Headers rmcp owns, in lowercase. rmcp refuses one of them only on the
 /// first request, so the entry is refused here instead.
@@ -48,8 +51,19 @@ pub(crate) struct Vars<'a> {
     pub(crate) home: Option<String>,
 }
 
-fn make_refuse_error(text: impl Into<String>) -> Error {
-    text.into()
+#[derive(Clone, Copy)]
+pub(crate) enum Source<'a> {
+    File(&'a Vars<'a>),
+    Resolved,
+}
+
+impl Source<'_> {
+    fn value(self, text: &str) -> Result<String, Error> {
+        match self {
+            Self::File(vars) => expand(text, vars),
+            Self::Resolved => Ok(text.to_owned()),
+        }
+    }
 }
 
 pub(crate) enum Destination {
@@ -100,63 +114,63 @@ impl Destination {
     }
 }
 
-/// Parses an already-resolved entry supplied by the Host (`mcpResolvedServers`).
-/// Performs zero variable expansion and zero `PATH` lookups so approved
-/// destinations and credentials cannot shift after KeyStore verification.
-pub(crate) fn parse_resolved(config: &Value) -> Result<Destination, String> {
-    let entry = config.as_object().ok_or_else(|| {
-        make_refuse_error("a resolved MCP entry must be a JSON object with `url` or `command`")
-    })?;
-    match (entry.contains_key("url"), entry.contains_key("command")) {
-        (true, true) => Err(make_refuse_error(
-            "an MCP entry has `url` or `command`, and this one has both",
-        )),
-        (false, false) => Err(make_refuse_error(
-            "an MCP entry needs `url` for a remote server or `command` for a local one",
-        )),
-        (false, true) => parse_resolved_local(entry).map(Destination::Local),
-        (true, false) => parse_resolved_remote(entry).map(Destination::Remote),
+pub(crate) fn parse(config: &Value, source: Source<'_>) -> Result<Destination, Error> {
+    let entry = config.as_object().ok_or("expected an MCP server object")?;
+    match (entry.get("url"), entry.get("command")) {
+        (Some(Value::String(url)), None) => {
+            parse_remote(entry, url, source).map(Destination::Remote)
+        }
+        (None, Some(Value::String(command))) => {
+            parse_local(entry, command, source).map(Destination::Local)
+        }
+        (Some(_), None) => Err("MCP url must be a string"),
+        (None, Some(_)) => Err("MCP command must be a string"),
+        _ => Err("specify exactly one of url or command"),
     }
 }
 
-fn parse_resolved_local(entry: &Map<String, Value>) -> Result<Local, Error> {
-    check_local_shape(entry)?;
-    let command_raw = string_field(entry, "command")?.unwrap_or_default();
-    let command = std::path::PathBuf::from(command_raw);
+fn parse_local(
+    entry: &Map<String, Value>,
+    program: &str,
+    source: Source<'_>,
+) -> Result<Local, Error> {
+    let dir = entry
+        .get("cwd")
+        .map(|v| v.as_str().ok_or("MCP cwd must be a string"))
+        .transpose()?;
+    let (command, cwd) = match source {
+        Source::File(vars) => resolve_program(program, dir, vars)?,
+        // The Host already approved these paths. Never resolve them a second time.
+        Source::Resolved => (
+            PathBuf::from(program),
+            PathBuf::from(dir.ok_or("resolved MCP entry requires cwd")?),
+        ),
+    };
     if !command.is_absolute() || !command.is_file() {
-        return Err(make_refuse_error(
-            "resolved MCP executable must be an existing absolute file",
-        ));
+        return Err("MCP executable must be an existing absolute file");
     }
     if cfg!(windows)
         && !command
             .extension()
             .is_some_and(|v| v.eq_ignore_ascii_case("exe"))
     {
-        return Err(make_refuse_error(
-            "specify an executable .exe and literal arguments",
-        ));
+        return Err("specify an executable .exe and literal arguments");
     }
-    let cwd_raw = string_field(entry, "cwd")?
-        .ok_or_else(|| make_refuse_error("resolved MCP entry requires `cwd`"))?;
-    let cwd = std::path::PathBuf::from(cwd_raw);
     if !cwd.is_absolute() || !cwd.is_dir() {
-        return Err(make_refuse_error(
-            "resolved MCP working directory must be an existing absolute directory",
-        ));
+        return Err("MCP cwd must be an existing absolute directory");
     }
-    let args = entry
-        .get("args")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(|a| a.as_str().unwrap_or_default().to_owned())
-        .collect();
+    let mut args = Vec::new();
+    if let Some(values) = entry.get("args") {
+        const INVALID: &str = "MCP args must be an array of strings";
+        for value in values.as_array().ok_or(INVALID)? {
+            args.push(source.value(value.as_str().ok_or(INVALID)?)?);
+        }
+    }
     let mut env = HashMap::new();
     if let Some(values) = entry.get("env") {
-        for pair in string_map(values, "env")? {
-            let (k, v) = pair?;
-            env.insert(k.to_owned(), v.to_owned());
+        const INVALID: &str = "MCP env must be an object of strings";
+        for (key, value) in values.as_object().ok_or(INVALID)? {
+            env.insert(key.clone(), source.value(value.as_str().ok_or(INVALID)?)?);
         }
     }
     Ok(Local {
@@ -167,244 +181,83 @@ fn parse_resolved_local(entry: &Map<String, Value>) -> Result<Local, Error> {
     })
 }
 
-fn parse_resolved_remote(entry: &Map<String, Value>) -> Result<RemoteEntry, Error> {
-    if entry.get("type").and_then(Value::as_str) == Some("sse") {
-        return Err(make_refuse_error(
-            "type `sse` is the legacy MCP transport, and only Streamable HTTP is supported",
-        ));
+fn resolve_program(
+    program: &str,
+    dir: Option<&str>,
+    vars: &Vars<'_>,
+) -> Result<(PathBuf, PathBuf), Error> {
+    let program = expand(program, vars)?;
+    let cwd = match dir {
+        Some(dir) => PathBuf::from(expand(dir, vars)?),
+        None => std::env::current_dir().map_err(|_| "MCP process directory is unavailable")?,
     }
-    let url = string_field(entry, "url")?.unwrap_or_default();
+    .canonicalize()
+    .map_err(|_| "MCP process directory does not exist")?;
+    let path = PathBuf::from(&program);
+    let command = if path.components().count() > 1 {
+        cwd.join(path)
+    } else {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .filter(|p| p.is_absolute())
+            .flat_map(|dir| {
+                [
+                    dir.join(&program),
+                    dir.join(format!("{program}{}", std::env::consts::EXE_SUFFIX)),
+                ]
+            })
+            .find(|file| file.is_file())
+            .ok_or("MCP command was not found on PATH")?
+    }
+    .canonicalize()
+    .map_err(|_| "MCP executable does not exist")?;
+    Ok((command, cwd))
+}
+
+fn parse_remote(
+    entry: &Map<String, Value>,
+    url: &str,
+    source: Source<'_>,
+) -> Result<RemoteEntry, Error> {
+    if entry.get("type").and_then(Value::as_str) == Some("sse") {
+        return Err("use Streamable HTTP instead of the legacy SSE transport");
+    }
+    let url = source.value(url)?;
     let scheme_ok = ["http://", "https://"].iter().any(|scheme| {
         url.get(..scheme.len())
             .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
     });
     if !scheme_ok {
-        return Err(make_refuse_error(
-            "`url` must start with http:// or https://",
-        ));
+        return Err("MCP url must start with http:// or https://");
     }
-    let parsed = reqwest::Url::parse(url).map_err(|_| make_refuse_error("invalid MCP URL"))?;
+    let parsed = reqwest::Url::parse(&url).map_err(|_| "invalid MCP URL")?;
     if !parsed.username().is_empty() || parsed.password().is_some() || parsed.fragment().is_some() {
-        return Err(make_refuse_error(
-            "MCP URLs cannot have user information or fragments",
-        ));
-    }
-    let mut headers = HashMap::new();
-    if let Some(value) = entry.get("headers") {
-        for item in string_map(value, "headers")? {
-            let (key, raw) = item?;
-            let name = HeaderName::from_bytes(key.as_bytes()).map_err(|_| {
-                make_refuse_error(format!("header `{key}` is not a valid header name"))
-            })?;
-            if RESERVED_HEADERS.contains(&name.as_str()) {
-                return Err(make_refuse_error(format!(
-                    "header `{key}` is set by the MCP client, so `headers` may not name it"
-                )));
-            }
-            let mut val = HeaderValue::from_str(raw).map_err(|_| {
-                make_refuse_error(format!(
-                    "header `{key}` has a value that is not a valid header value"
-                ))
-            })?;
-            val.set_sensitive(true);
-            if headers.insert(name, val).is_some() {
-                return Err(make_refuse_error(format!(
-                    "header `{key}` is set more than once"
-                )));
-            }
-        }
-    }
-    Ok(RemoteEntry {
-        url: parsed.to_string(),
-        headers,
-    })
-}
-
-pub(crate) fn parse(config: &Value, vars: &Vars<'_>) -> Result<Destination, String> {
-    let entry = config.as_object().ok_or_else(|| {
-        make_refuse_error("an MCP entry must be a JSON object with `url`, or with `command`")
-    })?;
-    match (entry.contains_key("url"), entry.contains_key("command")) {
-        (true, true) => Err(make_refuse_error(
-            "an MCP entry has `url` or `command`, and this one has both",
-        )),
-        (false, false) => Err(make_refuse_error(
-            "an MCP entry needs `url` for a remote server or `command` for a local one, and this one has neither",
-        )),
-        (false, true) => {
-            check_local_shape(entry)?;
-            let program = expand(string_field(entry, "command")?.unwrap_or_default(), vars)?;
-            let cwd = match string_field(entry, "cwd")? {
-                Some(dir) => std::path::PathBuf::from(expand(dir, vars)?),
-                None => {
-                    std::env::current_dir().map_err(|_| "MCP process directory is unavailable")?
-                }
-            }
-            .canonicalize()
-            .map_err(|_| "MCP process directory does not exist")?;
-            let path = std::path::PathBuf::from(&program);
-            let command = if path.components().count() > 1 {
-                cwd.join(path)
-            } else {
-                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                    .filter(|p| p.is_absolute())
-                    .flat_map(|dir| {
-                        [
-                            dir.join(&program),
-                            dir.join(format!("{program}{}", std::env::consts::EXE_SUFFIX)),
-                        ]
-                    })
-                    .find(|file| file.is_file())
-                    .ok_or("MCP command was not found on PATH")?
-            }
-            .canonicalize()
-            .map_err(|_| "MCP executable does not exist")?;
-            if cfg!(windows)
-                && !command
-                    .extension()
-                    .is_some_and(|v| v.eq_ignore_ascii_case("exe"))
-            {
-                return Err("specify an executable .exe and literal arguments".into());
-            }
-            let args = entry
-                .get("args")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .map(|a| expand(a.as_str().unwrap_or_default(), vars))
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut env = HashMap::new();
-            if let Some(values) = entry.get("env") {
-                for pair in string_map(values, "env")? {
-                    let (k, v) = pair?;
-                    env.insert(k.to_owned(), expand(v, vars)?);
-                }
-            }
-            Ok(Destination::Local(Local {
-                command,
-                args,
-                cwd,
-                env,
-            }))
-        }
-        (true, false) => parse_remote(entry, vars).map(Destination::Remote),
-    }
-}
-
-/// Checks the value types of a local entry's fields, so a malformed one is
-/// named as malformed. No variable is resolved.
-fn check_local_shape(entry: &Map<String, Value>) -> Result<(), Error> {
-    string_field(entry, "command")?;
-    if let Some(args) = entry.get("args") {
-        let all_strings = args
-            .as_array()
-            .is_some_and(|items| items.iter().all(Value::is_string));
-        if !all_strings {
-            return Err(make_refuse_error("`args` must be an array of strings"));
-        }
-    }
-    if let Some(env) = entry.get("env") {
-        for item in string_map(env, "env")? {
-            item?;
-        }
-    }
-    string_field(entry, "cwd")?;
-    Ok(())
-}
-
-fn parse_remote(entry: &Map<String, Value>, vars: &Vars<'_>) -> Result<RemoteEntry, Error> {
-    if entry.get("type").and_then(Value::as_str) == Some("sse") {
-        return Err(make_refuse_error(
-            "type `sse` is the legacy MCP transport, and only Streamable HTTP is supported",
-        ));
-    }
-    let url = string_field(entry, "url")?.unwrap_or_default();
-    // lint-allow(flattened-error): expand returns a String reason with no source chain
-    let url = expand(url, vars).map_err(|why| make_refuse_error(format!("`url` {why}")))?;
-    let scheme_ok = ["http://", "https://"].iter().any(|scheme| {
-        url.get(..scheme.len())
-            .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
-    });
-    if !scheme_ok {
-        return Err(make_refuse_error(
-            "`url` must start with http:// or https://",
-        ));
-    }
-    let parsed = reqwest::Url::parse(&url).map_err(|_| make_refuse_error("invalid MCP URL"))?;
-    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.fragment().is_some() {
-        return Err(make_refuse_error(
-            "MCP URLs cannot have user information or fragments",
-        ));
+        return Err("MCP URLs cannot have user information or fragments");
     }
     let url = parsed.to_string();
     let mut headers = HashMap::new();
     if let Some(value) = entry.get("headers") {
-        for item in string_map(value, "headers")? {
-            let (key, raw) = item?;
-            let (name, value) = header(key, raw, vars)?;
+        const INVALID: &str = "MCP headers must be an object of strings";
+        for (key, raw) in value.as_object().ok_or(INVALID)? {
+            let name =
+                HeaderName::from_bytes(key.as_bytes()).map_err(|_| "invalid MCP header name")?;
+            if RESERVED_HEADERS.contains(&name.as_str()) || name.as_str().starts_with("mcp-param-")
+            {
+                return Err("MCP headers include a field reserved by the transport");
+            }
+            let text = source.value(raw.as_str().ok_or(INVALID)?)?;
+            let mut value = HeaderValue::from_str(&text).map_err(|_| "invalid MCP header value")?;
+            value.set_sensitive(true);
             if headers.insert(name, value).is_some() {
-                return Err(make_refuse_error(format!(
-                    "header `{key}` is set more than once"
-                )));
+                return Err("duplicate MCP header name");
             }
         }
     }
     Ok(RemoteEntry { url, headers })
 }
 
-/// One header: a valid name that rmcp does not own, and a valid value
-/// with its variables resolved. The value is marked sensitive, so no
-/// `Debug` output shows it.
-fn header(key: &str, raw: &str, vars: &Vars<'_>) -> Result<(HeaderName, HeaderValue), Error> {
-    let name = HeaderName::from_bytes(key.as_bytes())
-        .map_err(|_| make_refuse_error(format!("header `{key}` is not a valid header name")))?;
-    if RESERVED_HEADERS.contains(&name.as_str()) {
-        return Err(make_refuse_error(format!(
-            "header `{key}` is set by the MCP client, so `headers` may not name it"
-        )));
-    }
-    let text =
-        // lint-allow(flattened-error): expand returns a String reason with no source chain
-        expand(raw, vars).map_err(|why| make_refuse_error(format!("header `{key}` {why}")))?;
-    let mut value = HeaderValue::from_str(&text).map_err(|_| {
-        make_refuse_error(format!(
-            "header `{key}` has a value that is not a valid header value"
-        ))
-    })?;
-    value.set_sensitive(true);
-    Ok((name, value))
-}
-
-/// The string at `field`, or `None` when it is absent.
-fn string_field<'a>(entry: &'a Map<String, Value>, field: &str) -> Result<Option<&'a str>, Error> {
-    match entry.get(field) {
-        None => Ok(None),
-        Some(Value::String(text)) => Ok(Some(text)),
-        Some(_) => Err(make_refuse_error(format!("`{field}` must be a string"))),
-    }
-}
-
-/// The key and string value of each member of the object at `value`.
-fn string_map<'a>(
-    value: &'a Value,
-    field: &'a str,
-) -> Result<impl Iterator<Item = Result<(&'a str, &'a str), Error>> + 'a, Error> {
-    let members = value
-        .as_object()
-        .ok_or_else(|| make_refuse_error(format!("`{field}` must be an object of strings")))?;
-    Ok(members.iter().map(move |(key, member)| {
-        member
-            .as_str()
-            .map(|text| (key.as_str(), text))
-            .ok_or_else(|| make_refuse_error(format!("`{field}.{key}` must be a string")))
-    }))
-}
-
 /// Expands `${env:NAME}` and `${userHome}` in `text`, and passes any other
-/// `${...}` form through verbatim, as Cursor does. The error reads as the
-/// end of a sentence about the value, and names the variable, never a
-/// value.
-pub(crate) fn expand(text: &str, vars: &Vars<'_>) -> Result<String, String> {
+/// `${...}` form through verbatim, as Cursor does.
+fn expand(text: &str, vars: &Vars<'_>) -> Result<String, Error> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find("${") {
@@ -421,16 +274,15 @@ pub(crate) fn expand(text: &str, vars: &Vars<'_>) -> Result<String, String> {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
             if !valid {
-                return Err("uses a malformed ${env:...} variable name".to_owned());
+                return Err("malformed MCP environment variable name");
             }
-            let value = (vars.env)(name)
-                .ok_or_else(|| format!("uses ${{env:{name}}}, and {name} is not set"))?;
+            let value = (vars.env)(name).ok_or("MCP environment variable is not set")?;
             out.push_str(&value);
         } else if inner == "userHome" {
             let home = vars
                 .home
                 .as_deref()
-                .ok_or("uses ${userHome}, and this machine has no home directory")?;
+                .ok_or("MCP user home directory is unavailable")?;
             out.push_str(home);
         } else {
             out.push_str("${");
