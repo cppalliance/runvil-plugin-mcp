@@ -88,6 +88,44 @@ fn playback_preserves_explicit_empty_selection_and_rejects_tampered_routes() {
 }
 
 #[test]
+fn server_profiles_preserve_old_recordings_and_match_recorded_routes() {
+    let plugin = Mcp::load().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let restore = |metadata: Value| {
+        let pack = catalog_for(&plugin, "{}");
+        runtime.block_on(
+            pack.prepare(Preparation::Restore {
+                tools: vec![tool()],
+                metadata,
+            })
+            .unwrap(),
+        )
+    };
+    let mut rows = json!({"demo__greet":["demo","greet","a".repeat(64)]});
+    assert_eq!(restore(rows.clone()).unwrap(), rows);
+    rows[PROFILES] = json!({"demo":{
+        "protocol_version":"2025-11-25", "tool_count":1,
+        "capabilities":{"tools":true,"list_changed":false,"resources":false,
+                        "prompts":false,"completions":false}
+    }});
+    assert_eq!(restore(rows.clone()).unwrap(), rows);
+    for (field, value) in [
+        ("tool_count", json!(2)),
+        ("name", json!("bad\nname")),
+        ("protocol_version", json!("unknown")),
+        ("instructions", json!("private")),
+    ] {
+        let mut bad = rows.clone();
+        bad[PROFILES]["demo"][field] = value;
+        assert!(restore(bad).is_err());
+    }
+    rows[PROFILES]["other"] = rows[PROFILES]["demo"].clone();
+    assert!(restore(rows).is_err());
+}
+
+#[test]
 fn restoration_checks_server_identity_and_both_catalog_budgets() {
     let plugin = Mcp::load().unwrap();
     let access = Access {

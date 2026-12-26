@@ -37,6 +37,19 @@ return tools.call(issue, { owner = "example", repo = "project", issue_number = 4
 
 Simple IDs such as `mcp/github__get_issue` still work. For names with punctuation, mixed case or long components, use `mcp:tool` instead of constructing an ID.
 
+## Inspect a server
+
+`mcp:server(name)` returns a snapshot for a server listed by `mcp:servers()`. It returns `nil` for unavailable servers and recordings made before server details were recorded.
+
+```lua
+local info = mcp:server("notes")
+if info then
+    return info.protocol_version .. ": " .. info.tool_count .. " tools"
+end
+```
+
+`protocol_version` is the negotiated revision. The server's own `name` and `version` are optional display labels, distinct from the configured namespace. `capabilities` contains booleans for `tools`, `list_changed`, `resources`, `prompts` and `completions`. These describe what the server advertises. They do not grant access or add model tools. Inspection uses recorded facts, not a live health check.
+
 ## Results and errors
 
 `tools.call` returns a string. The client joins text blocks and embedded text resources with blank lines. A resource link becomes a URI label. Images, audio and binary resources become placeholders. If the server sends an empty content list, the client returns `structuredContent` as JSON text when present, otherwise an empty string. When both are present, content blocks take precedence.

@@ -2,8 +2,10 @@
 
 mod entry;
 mod prelude;
+mod profile;
 mod server;
 
+use profile::Profile;
 use runvil_plugin_sdk::{
     BoxFuture, LuaError, LuaPrelude, LuaValue, Pack, PackInfo, Plugin, PluginHost, PluginRun,
     Preparation, Refusal, ToolCall, ToolError, ToolErrorKind, ToolInfo, ToolOutput,
@@ -227,7 +229,7 @@ impl PluginRun for Access {
     fn new_pack(&self, _: &str) -> Result<Box<dyn Pack>, Refusal> {
         Ok(Box::new(Catalog {
             access: self.clone(),
-            routes: Arc::default(),
+            snapshot: Arc::default(),
         }))
     }
 }
@@ -255,9 +257,11 @@ struct Route {
     tool: ToolInfo,
 }
 type Routes = BTreeMap<String, Route>;
+// A local tool ID cannot contain '$'. Older journals consist only of route rows.
+const PROFILES: &str = "$servers.v1";
 struct Catalog {
     access: Access,
-    routes: Arc<OnceLock<Routes>>,
+    snapshot: Arc<OnceLock<RunCatalog>>,
 }
 
 fn invalid() -> Refusal {
@@ -267,10 +271,27 @@ fn invalid() -> Refusal {
 #[derive(Default)]
 struct RunCatalog {
     routes: Routes,
+    profiles: BTreeMap<String, Profile>,
     bytes: usize,
 }
 
 impl RunCatalog {
+    fn metadata(&self) -> Result<Value, Refusal> {
+        let mut rows: serde_json::Map<_, _> = self
+            .routes
+            .iter()
+            .map(|(key, r)| (key.clone(), json!([r.namespace, r.name, r.identity])))
+            .collect();
+        if !self.profiles.is_empty() {
+            rows.insert(PROFILES.into(), json!(self.profiles));
+        }
+        let metadata = Value::Object(rows);
+        if serde_json::to_vec(&metadata).map_err(|_| invalid())?.len() > MAX_RUN_BYTES {
+            return Err(Refusal::new("MCP route metadata exceeds 8 MiB"));
+        }
+        Ok(metadata)
+    }
+
     fn insert(
         &mut self,
         namespace: &str,
@@ -308,7 +329,7 @@ impl Access {
         }
     }
 
-    async fn snapshot(&self, required: bool) -> Result<Routes, Refusal> {
+    async fn snapshot(&self, required: bool) -> Result<RunCatalog, Refusal> {
         if self.servers.deferred {
             self.start_selected();
         }
@@ -334,6 +355,12 @@ impl Access {
                 State::Starting | State::Ready(_) => continue,
             };
             ready.mark_used();
+            if !ready.catalog.is_empty() {
+                let info = ready.peer.peer_info().ok_or_else(invalid)?;
+                catalog
+                    .profiles
+                    .insert(namespace.clone(), Profile::new(&info, ready.catalog.len()));
+            }
             for original in ready.catalog.values() {
                 catalog.insert(namespace, &server.identity, (**original).clone())?;
             }
@@ -341,14 +368,16 @@ impl Access {
         if required && !failed.is_empty() && failed.len() == self.allowed.len() {
             return Err(Refusal::new(failed.join(", ")));
         }
-        Ok(catalog.routes)
+        Ok(catalog)
     }
 
-    fn restore(&self, tools: Vec<ToolInfo>, metadata: &Value) -> Result<Routes, Refusal> {
+    fn restore(&self, tools: Vec<ToolInfo>, metadata: &Value) -> Result<RunCatalog, Refusal> {
         let mut catalog = RunCatalog::default();
         let mut listings = BTreeMap::new();
+        let profiles = metadata.get(PROFILES);
         if tools.len() > MAX_RUN_TOOLS
-            || metadata.as_object().ok_or_else(invalid)?.len() != tools.len()
+            || metadata.as_object().ok_or_else(invalid)?.len()
+                != tools.len() + usize::from(profiles.is_some())
         {
             return Err(invalid());
         }
@@ -398,16 +427,31 @@ impl Access {
         if listings.len() > MAX_SERVERS {
             return Err(invalid());
         }
-        Ok(catalog.routes)
+        if let Some(rows) = profiles {
+            let rows = rows.as_object().ok_or_else(invalid)?;
+            if rows.is_empty() || rows.len() != listings.len() {
+                return Err(invalid());
+            }
+            for (namespace, (_, budget)) in listings {
+                let row = rows.get(namespace).ok_or_else(invalid)?;
+                let profile: Profile =
+                    serde_json::from_value(row.clone()).map_err(|_| invalid())?;
+                if !profile.valid(budget.count) {
+                    return Err(invalid());
+                }
+                catalog.profiles.insert(namespace.clone(), profile);
+            }
+        }
+        Ok(catalog)
     }
 }
 
 impl Pack for Catalog {
     fn prepare(&self, mode: Preparation) -> Option<BoxFuture<'static, Result<Value, Refusal>>> {
         let access = self.access.clone();
-        let target = self.routes.clone();
+        let target = self.snapshot.clone();
         Some(Box::pin(async move {
-            let routes = match mode {
+            let snapshot = match mode {
                 Preparation::Restore { tools, metadata } => access.restore(tools, &metadata)?,
                 other => {
                     access
@@ -415,12 +459,9 @@ impl Pack for Catalog {
                         .await?
                 }
             };
-            let metadata = routes
-                .iter()
-                .map(|(key, r)| (key.clone(), json!([r.namespace, r.name, r.identity])))
-                .collect();
-            target.set(routes).map_err(|_| invalid())?;
-            Ok(Value::Object(metadata))
+            let metadata = snapshot.metadata()?;
+            target.set(snapshot).map_err(|_| invalid())?;
+            Ok(metadata)
         }))
     }
 
@@ -429,15 +470,15 @@ impl Pack for Catalog {
     // range reads. Let the script decide what to fetch and how much to pass
     // to the model.
     fn tools(&self) -> Vec<ToolInfo> {
-        self.routes
+        self.snapshot
             .get()
             .into_iter()
-            .flat_map(|r| r.values())
+            .flat_map(|s| s.routes.values())
             .map(|r| r.tool.clone())
             .collect()
     }
     fn open<'a>(&self, lua: &LuaPrelude<'a>, env: LuaValue<'a>, id: &str) -> Result<(), LuaError> {
-        prelude::install(lua, env, id, self.routes.clone())
+        prelude::install(lua, env, id, self.snapshot.clone())
     }
     fn call<'a>(&'a self, call: ToolCall<'a>) -> BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
@@ -448,9 +489,9 @@ impl Pack for Catalog {
                 )
             };
             let route = self
-                .routes
+                .snapshot
                 .get()
-                .and_then(|r| r.get(call.tool()))
+                .and_then(|s| s.routes.get(call.tool()))
                 .ok_or_else(unavailable)?;
             let server = self
                 .access

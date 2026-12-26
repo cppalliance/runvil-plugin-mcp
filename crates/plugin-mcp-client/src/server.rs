@@ -512,7 +512,7 @@ fn mcp_tool_info(namespace: &str, tool: rmcp::model::Tool) -> ToolInfo {
 /// Apply the same limits to an original server listing and a restored one.
 #[derive(Default)]
 pub(crate) struct ListingBudget {
-    count: usize,
+    pub(super) count: usize,
     bytes: usize,
 }
 

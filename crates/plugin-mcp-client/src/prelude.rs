@@ -1,5 +1,5 @@
 //! Resolve original MCP names against the run's frozen, permitted tools.
-use super::{Routes, local_name};
+use super::{Routes, RunCatalog, local_name};
 use runvil_plugin_sdk::{LuaError, LuaKind, LuaPrelude, LuaValue, drop_userdata, sys::*};
 use std::{
     collections::BTreeSet,
@@ -9,14 +9,18 @@ use std::{
 
 struct Index {
     pack: String,
-    routes: Arc<OnceLock<Routes>>,
+    snapshot: Arc<OnceLock<RunCatalog>>,
 }
 
 impl Index {
-    fn routes(&self) -> Result<&Routes, LuaError> {
-        self.routes
+    fn catalog(&self) -> Result<&RunCatalog, LuaError> {
+        self.snapshot
             .get()
             .ok_or_else(|| LuaError::new("MCP catalog is not ready"))
+    }
+
+    fn routes(&self) -> Result<&Routes, LuaError> {
+        Ok(&self.catalog()?.routes)
     }
 
     fn tool_id(&self, server: &str, name: &str) -> Result<Option<String>, LuaError> {
@@ -73,6 +77,7 @@ const METHODS: &[RvMethod] = &[
     method!(offer),
     method!(offer_dynamic),
     method!(tool),
+    method!(server),
     method!(servers),
     method!(tools),
 ];
@@ -101,7 +106,7 @@ pub(super) fn install<'a>(
     lua: &LuaPrelude<'a>,
     env: LuaValue<'a>,
     id: &str,
-    routes: Arc<OnceLock<Routes>>,
+    snapshot: Arc<OnceLock<RunCatalog>>,
 ) -> Result<(), LuaError> {
     let tools = lua.get_field(env, "tools")?;
     // SAFETY: TYPE owns a boxed Index and its matching destructor.
@@ -110,7 +115,7 @@ pub(super) fn install<'a>(
             &TYPE.0,
             Index {
                 pack: id.to_owned(),
-                routes,
+                snapshot,
             },
         )?
     };
@@ -123,6 +128,17 @@ pub(super) fn install<'a>(
         lua.get_field(tools, "offer_dynamic")?,
     )?;
     lua.set_field(env, "mcp", object)
+}
+
+fn server<'a>(lua: &LuaPrelude<'a>, index: &Index, args: &[LuaValue<'a>]) -> Result<(), LuaError> {
+    let [_, namespace] = args else {
+        return Err(LuaError::new("expected mcp:server(name)"));
+    };
+    let name = lua.string_str(*namespace)?;
+    let Some(profile) = index.catalog()?.profiles.get(&name) else {
+        return lua.return_values(&[LuaValue::nil()]);
+    };
+    lua.return_values(&[lua.from_json("mcp:server", &serde_json::json!(profile).to_string())?])
 }
 
 fn servers<'a>(lua: &LuaPrelude<'a>, index: &Index, args: &[LuaValue<'a>]) -> Result<(), LuaError> {

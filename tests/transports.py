@@ -30,7 +30,9 @@ def reply(request, transport, lifecycle="modern"):
         result = {
             "resultType": "complete",
             "supportedVersions": [MODERN],
-            "capabilities": {"tools": {}},
+            "capabilities": {"tools": {}, "resources": {}},
+            "_meta": {"io.modelcontextprotocol/serverInfo": {"name": transport, "version": "1"}},
+            "instructions": "fixture-private-instructions",
             "ttlMs": 0,
             "cacheScope": "private",
         }
@@ -270,6 +272,17 @@ class Transports(unittest.TestCase):
 
     def exercise(self, *options, lifecycle="modern"):
         args = ["--workspace", "prompts", "--journal", "runs.db", *options]
+        if options:
+            version = MODERN if lifecycle == "modern" else "2024-11-05"
+            inspect = f"""local info = mcp:server("demo")
+assert(info.name == "stdio" and info.version == "1" and info.tool_count == 2)
+assert(info.protocol_version == "{version}" and info.capabilities.tools)
+assert(info.capabilities.resources == {str(lifecycle == "modern").lower()})
+assert(info.instructions == nil and info._meta == nil)
+"""
+            (self.workspace / "client.md").write_text(
+                PROMPT.replace("tools.offer_dynamic", inspect + "tools.offer_dynamic"), encoding="utf8",
+            )
         with http_server(lifecycle) as server:
             self.configure(server, lifecycle)
             text = self.invoke("client.md", *args)
@@ -304,7 +317,7 @@ class Transports(unittest.TestCase):
             self.assertEqual(server.methods, [])
             self.assertFalse((self.root / "starts.txt").exists())
         for topic in (
-            "mcp:servers()", "mcp:tools(server)", "mcp:tool(server, name)",
+            "mcp:servers()", "mcp:server(name)", "mcp:tools(server)", "mcp:tool(server, name)",
             "mcp:offer(", "mcp:offer_dynamic(", "structuredContent", "isError",
             "RUNVIL_MCP_CONFIG", "mcpResolvedServers", "runvil.toml", "mcpDeferred",
             MODERN, LEGACY, "2024-11-05", "2 minutes", "5 minutes", "8 MiB",
@@ -328,6 +341,7 @@ class Transports(unittest.TestCase):
         prompt = PROMPT.split("tools.offer_dynamic")[0] + """\
 local servers = mcp:servers()
 assert(#servers == 1 and servers[1] == "Docs.Team")
+assert(mcp:server("demo") == nil and mcp:server("Docs.Team").tool_count == 2)
 local names = mcp:tools("Docs.Team")
 assert(#names == 2 and names[1] == "greet" and names[2] == "other")
 assert(#mcp:tools("demo") == 0 and mcp:tool("demo", "greet") == nil)
