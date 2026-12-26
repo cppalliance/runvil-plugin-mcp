@@ -12,11 +12,25 @@ import threading
 import unittest
 
 
-def reply(request, transport):
+def reply(request, transport, lifecycle="modern"):
     if "id" not in request:
         return None
     method = request["method"]
-    if method == "initialize":
+    if method == "server/discover":
+        if lifecycle == "legacy":
+            return {
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "error": {"code": -32601, "message": "Method not found"},
+            }
+        result = {
+            "resultType": "complete",
+            "supportedVersions": ["2026-07-28"],
+            "capabilities": {"tools": {}},
+            "ttlMs": 0,
+            "cacheScope": "private",
+        }
+    elif method == "initialize":
         result = {
             "protocolVersion": request["params"]["protocolVersion"],
             "capabilities": {"tools": {}},
@@ -40,13 +54,16 @@ def reply(request, transport):
     return {"jsonrpc": "2.0", "id": request["id"], "result": result}
 
 
-def serve_stdio():
+def serve_stdio(lifecycle="modern"):
     assert "OPENAI_API_KEY" not in os.environ
     assert os.environ["TOKEN"] == "only-the-child"
     with open("starts.txt", "a", encoding="ascii") as log:
         log.write("start\n")
     for line in sys.stdin:
-        response = reply(json.loads(line), "stdio")
+        request = json.loads(line)
+        with open("stdio-methods.txt", "a", encoding="ascii") as log:
+            log.write(request["method"] + "\n")
+        response = reply(request, "stdio", lifecycle)
         if response:
             print(json.dumps(response), flush=True)
 
@@ -99,9 +116,23 @@ class Handler(BaseHTTPRequestHandler):
             return
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.methods.append(request["method"])
-        response = reply(request, "http")
+        response = reply(request, "http", self.server.lifecycle)
+        if self.server.legacy_version:
+            if request["method"] == "server/discover":
+                response = {"jsonrpc": "2.0", "id": request["id"],
+                            "error": {"code": -32601, "message": "Method not found"}}
+            elif request["method"] == "initialize":
+                self.server.offered_versions.append(request["params"]["protocolVersion"])
+                response["result"]["protocolVersion"] = self.server.legacy_version
+            elif request["method"] == "tools/call":
+                self.server.sessions.append(self.headers.get("Mcp-Session-Id"))
+                if self.server.expire_session:
+                    self.send_error(404)
+                    return
         data = json.dumps(response).encode() if response else b""
         self.send_response(200 if response else 202)
+        if self.server.legacy_version and request["method"] == "initialize":
+            self.send_header("Mcp-Session-Id", "fixture-session")
         if response:
             self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
@@ -110,10 +141,15 @@ class Handler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def http_server():
+def http_server(lifecycle="modern"):
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        server.lifecycle = lifecycle
         server.methods = []
         server.rounds = []
+        server.legacy_version = None
+        server.expire_session = False
+        server.offered_versions = []
+        server.sessions = []
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
         try:
@@ -176,10 +212,10 @@ class Transports(unittest.TestCase):
             RUNVIL_MODEL="openai/gpt-5", HOME=str(self.root), USERPROFILE=str(self.root),
         )
 
-    def configure(self, server):
+    def configure(self, server, lifecycle="modern"):
         self.config.write_text(json.dumps({"mcpServers": {
             "demo": {
-                "command": sys.executable, "args": ["-u", str(Path(__file__).resolve()), "--stdio"],
+                "command": sys.executable, "args": ["-u", str(Path(__file__).resolve()), "--stdio", lifecycle],
                 "cwd": str(self.root), "env": {"TOKEN": "only-the-child"},
             },
             "remote": {
@@ -188,15 +224,29 @@ class Transports(unittest.TestCase):
             },
         }}), encoding="utf8")
 
-    def exercise(self, *options):
+    def exercise(self, *options, lifecycle="modern"):
         args = ["--workspace", "prompts", "--journal", "runs.db", *options]
-        with http_server() as server:
-            self.configure(server)
+        with http_server(lifecycle) as server:
+            self.configure(server, lifecycle)
             text = self.invoke("client.md", *args)
             # Lua receives the server text verbatim. Trust is separate metadata.
             self.assertIn("hello from stdiohello from http", text.splitlines())
             self.assertEqual(server.methods.count("tools/call"), 1)
-            self.assertEqual(server.methods.count("initialize"), 1)
+            stdio_methods = (self.root / "stdio-methods.txt").read_text().splitlines()
+            if lifecycle == "modern":
+                self.assertEqual(server.methods[0], "server/discover")
+                self.assertNotIn("initialize", server.methods)
+                self.assertEqual(stdio_methods[0], "server/discover")
+                self.assertNotIn("initialize", stdio_methods)
+            else:
+                self.assertEqual(
+                    server.methods[:3],
+                    ["server/discover", "initialize", "notifications/initialized"],
+                )
+                self.assertEqual(
+                    stdio_methods[:3],
+                    ["server/discover", "initialize", "notifications/initialized"],
+                )
         self.config.write_text("unreadable as JSON", encoding="utf8")
         for flags in [[], ["--offline"]]:
             replay = self.invoke("replay", "1", *args, *flags)
@@ -207,10 +257,13 @@ class Transports(unittest.TestCase):
         self.assertIn("permissions changed", error)
 
     def test_linked(self):
-        self.exercise()
+        self.exercise(lifecycle="modern")
+
+    def test_linked_legacy(self):
+        self.exercise(lifecycle="legacy")
 
     def test_shared_library(self):
-        self.exercise("--plugin", LIB)
+        self.exercise("--plugin", LIB, lifecycle="modern")
 
     def test_model_sees_only_promoted_schemas_and_can_call_them(self):
         with http_server() as server:
@@ -243,6 +296,24 @@ return messages[#messages].content
         self.assertIn("finished", replay)
         self.assertEqual((self.root / "starts.txt").read_text(), "start\n")
 
+    def exercise_http_session(self, version, *, expire=False):
+        with http_server() as server:
+            server.legacy_version = version
+            server.expire_session = expire
+            self.configure(server)
+            output = self.invoke("--workspace", "prompts", "client.md", "--plugin", LIB,
+                                 success=not expire)
+            self.assertEqual(server.sessions, ["fixture-session"])
+            self.assertEqual(server.offered_versions, ["2025-11-25"])
+            if not expire:
+                self.assertIn("hello from http", output)
+
+    def test_older_http_server_selects_its_own_revision(self):
+        self.exercise_http_session("2025-03-26")
+
+    def test_expired_session_does_not_repeat_a_call(self):
+        self.exercise_http_session("2025-11-25", expire=True)
+
     def test_host_selection(self):
         with http_server() as server:
             self.configure(server)
@@ -255,7 +326,7 @@ return messages[#messages].content
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--stdio"]:
-        serve_stdio()
+    if sys.argv[1:2] == ["--stdio"]:
+        serve_stdio(sys.argv[2] if len(sys.argv) > 2 else "modern")
     else:
         unittest.main()

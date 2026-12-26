@@ -9,19 +9,23 @@ use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use reqwest::header::{HeaderName, HeaderValue};
+use rmcp::ServiceError;
 use rmcp::model::{
     CallToolRequest, CallToolRequestParams, CallToolResult, CancelledNotificationParam,
     ClientCapabilities, ClientConfig, ClientJsonRpcMessage, ClientRequest, ContentBlock,
-    Implementation, JsonObject, PaginatedRequestParams, RequestId, ResourceContents, ServerResult,
+    Implementation, JsonObject, PaginatedRequestParams, ProtocolVersion, RequestId,
+    ResourceContents, ServerResult,
 };
-use rmcp::service::{ClientInitializeError, Peer, PeerRequestOptions, RoleClient, RunningService};
+use rmcp::service::{
+    ClientInitializeError, ClientLifecycleMode, ClientServiceExt, Peer, PeerRequestOptions,
+    RoleClient, RunningService,
+};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::common::client_side_sse::BoxedSseResponse;
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClient, StreamableHttpClientTransportConfig, StreamableHttpError,
     StreamableHttpPostResponse, StreamableHttpResponseLimits,
 };
-use rmcp::{ServiceError, ServiceExt};
 use runvil_plugin_sdk::{ToolError as Error, ToolErrorKind as ErrorCode, ToolInfo};
 use serde_json::Value;
 use tokio::runtime::Handle;
@@ -447,6 +451,7 @@ pub(crate) async fn run(
     let Ok(client) = reqwest::Client::builder()
         .pool_max_idle_per_host(0)
         .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .build()
     else {
         let reason = "the MCP HTTP client could not be initialized".to_owned();
@@ -468,21 +473,36 @@ pub(crate) async fn run(
             let config = ClientConfig::new(
                 ClientCapabilities::default(),
                 Implementation::new("Runvil", env!("CARGO_PKG_VERSION")),
-            );
+            )
+            // Discovery selects its own version. Only older peers use initialize.
+            .with_protocol_version(rmcp::model::ProtocolVersion::LATEST_WITH_INITIALIZE);
+            let lifecycle = ClientLifecycleMode::Auto {
+                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+                legacy_version: None,
+            };
             let service = match &entry {
                 Destination::Remote(remote) => {
                     config
-                        .serve(StreamableHttpClientTransport::with_client(
-                            HttpClient {
-                                inner: client.clone(),
-                                startup: gate_rx,
-                            },
-                            StreamableHttpClientTransportConfig::with_uri(remote.url.clone())
-                                .custom_headers(remote.headers.clone()),
-                        ))
+                        .serve_with_lifecycle(
+                            StreamableHttpClientTransport::with_client(
+                                HttpClient {
+                                    inner: client.clone(),
+                                    startup: gate_rx,
+                                },
+                                StreamableHttpClientTransportConfig::with_uri(remote.url.clone())
+                                    // Session recovery would repeat the original tools/call.
+                                    .reinit_on_expired_session(false)
+                                    .custom_headers(remote.headers.clone()),
+                            ),
+                            lifecycle,
+                        )
                         .await
                 }
-                Destination::Local(local) => config.serve(local.launch()?).await,
+                Destination::Local(local) => {
+                    config
+                        .serve_with_lifecycle(local.launch()?, lifecycle)
+                        .await
+                }
             }
             .map_err(|e| format!("the MCP handshake failed: {}", handshake_cause(&e)))?;
             guard.disarm();

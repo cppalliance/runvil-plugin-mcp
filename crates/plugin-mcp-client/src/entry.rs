@@ -10,11 +10,13 @@ use serde_json::{Map, Value};
 
 /// Headers rmcp owns, in lowercase. rmcp refuses one of them only on the
 /// first request, so the entry is refused here instead.
-const RESERVED_HEADERS: [&str; 8] = [
+const RESERVED_HEADERS: [&str; 10] = [
     "accept",
     "mcp-session-id",
     "last-event-id",
     "mcp-protocol-version",
+    "mcp-method",
+    "mcp-name",
     "host",
     "content-type",
     "content-length",
@@ -96,6 +98,126 @@ impl Destination {
         };
         crate::hex(&Sha256::digest(address.to_string().as_bytes()))
     }
+}
+
+/// Parses an already-resolved entry supplied by the Host (`mcpResolvedServers`).
+/// Performs zero variable expansion and zero `PATH` lookups so approved
+/// destinations and credentials cannot shift after KeyStore verification.
+pub(crate) fn parse_resolved(config: &Value) -> Result<Destination, String> {
+    let entry = config.as_object().ok_or_else(|| {
+        make_refuse_error("a resolved MCP entry must be a JSON object with `url` or `command`")
+    })?;
+    match (entry.contains_key("url"), entry.contains_key("command")) {
+        (true, true) => Err(make_refuse_error(
+            "an MCP entry has `url` or `command`, and this one has both",
+        )),
+        (false, false) => Err(make_refuse_error(
+            "an MCP entry needs `url` for a remote server or `command` for a local one",
+        )),
+        (false, true) => parse_resolved_local(entry).map(Destination::Local),
+        (true, false) => parse_resolved_remote(entry).map(Destination::Remote),
+    }
+}
+
+fn parse_resolved_local(entry: &Map<String, Value>) -> Result<Local, Error> {
+    check_local_shape(entry)?;
+    let command_raw = string_field(entry, "command")?.unwrap_or_default();
+    let command = std::path::PathBuf::from(command_raw);
+    if !command.is_absolute() || !command.is_file() {
+        return Err(make_refuse_error(
+            "resolved MCP executable must be an existing absolute file",
+        ));
+    }
+    if cfg!(windows)
+        && !command
+            .extension()
+            .is_some_and(|v| v.eq_ignore_ascii_case("exe"))
+    {
+        return Err(make_refuse_error(
+            "specify an executable .exe and literal arguments",
+        ));
+    }
+    let cwd_raw = string_field(entry, "cwd")?
+        .ok_or_else(|| make_refuse_error("resolved MCP entry requires `cwd`"))?;
+    let cwd = std::path::PathBuf::from(cwd_raw);
+    if !cwd.is_absolute() || !cwd.is_dir() {
+        return Err(make_refuse_error(
+            "resolved MCP working directory must be an existing absolute directory",
+        ));
+    }
+    let args = entry
+        .get("args")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|a| a.as_str().unwrap_or_default().to_owned())
+        .collect();
+    let mut env = HashMap::new();
+    if let Some(values) = entry.get("env") {
+        for pair in string_map(values, "env")? {
+            let (k, v) = pair?;
+            env.insert(k.to_owned(), v.to_owned());
+        }
+    }
+    Ok(Local {
+        command,
+        args,
+        cwd,
+        env,
+    })
+}
+
+fn parse_resolved_remote(entry: &Map<String, Value>) -> Result<RemoteEntry, Error> {
+    if entry.get("type").and_then(Value::as_str) == Some("sse") {
+        return Err(make_refuse_error(
+            "type `sse` is the legacy MCP transport, and only Streamable HTTP is supported",
+        ));
+    }
+    let url = string_field(entry, "url")?.unwrap_or_default();
+    let scheme_ok = ["http://", "https://"].iter().any(|scheme| {
+        url.get(..scheme.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
+    });
+    if !scheme_ok {
+        return Err(make_refuse_error(
+            "`url` must start with http:// or https://",
+        ));
+    }
+    let parsed = reqwest::Url::parse(url).map_err(|_| make_refuse_error("invalid MCP URL"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.fragment().is_some() {
+        return Err(make_refuse_error(
+            "MCP URLs cannot have user information or fragments",
+        ));
+    }
+    let mut headers = HashMap::new();
+    if let Some(value) = entry.get("headers") {
+        for item in string_map(value, "headers")? {
+            let (key, raw) = item?;
+            let name = HeaderName::from_bytes(key.as_bytes()).map_err(|_| {
+                make_refuse_error(format!("header `{key}` is not a valid header name"))
+            })?;
+            if RESERVED_HEADERS.contains(&name.as_str()) {
+                return Err(make_refuse_error(format!(
+                    "header `{key}` is set by the MCP client, so `headers` may not name it"
+                )));
+            }
+            let mut val = HeaderValue::from_str(raw).map_err(|_| {
+                make_refuse_error(format!(
+                    "header `{key}` has a value that is not a valid header value"
+                ))
+            })?;
+            val.set_sensitive(true);
+            if headers.insert(name, val).is_some() {
+                return Err(make_refuse_error(format!(
+                    "header `{key}` is set more than once"
+                )));
+            }
+        }
+    }
+    Ok(RemoteEntry {
+        url: parsed.to_string(),
+        headers,
+    })
 }
 
 pub(crate) fn parse(config: &Value, vars: &Vars<'_>) -> Result<Destination, String> {

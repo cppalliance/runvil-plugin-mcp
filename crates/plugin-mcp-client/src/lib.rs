@@ -77,7 +77,12 @@ impl Plugin for Mcp {
             Some(Value::Object(entries)) => entries,
             _ => return Err(Refusal::new("mcpServers requires an object")),
         };
-        if entries.len() > 128 {
+        let resolved_entries = match document.get_mut("mcpResolvedServers").map(Value::take) {
+            None | Some(Value::Null) => Default::default(),
+            Some(Value::Object(entries)) => entries,
+            _ => return Err(Refusal::new("mcpResolvedServers requires an object")),
+        };
+        if entries.len().saturating_add(resolved_entries.len()) > 128 {
             return Err(Refusal::new("too many MCP servers"));
         }
         let vars = entry::Vars {
@@ -85,12 +90,31 @@ impl Plugin for Mcp {
             home: std::env::home_dir().map(|p| p.to_string_lossy().into_owned()),
         };
         let mut destinations = BTreeSet::new();
+        let mut names = BTreeSet::new();
         let mut parsed = Vec::new();
         for (name, config) in entries {
             if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
                 return Err(Refusal::new("invalid MCP namespace"));
             }
+            if !names.insert(name.clone()) {
+                return Err(Refusal::new("duplicate MCP namespace"));
+            }
             let result = entry::parse(&config, &vars);
+            if let Ok(server) = &result
+                && !destinations.insert(server.identity())
+            {
+                return Err(Refusal::new("configure each MCP destination only once"));
+            }
+            parsed.push((name, result));
+        }
+        for (name, config) in resolved_entries {
+            if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
+                return Err(Refusal::new("invalid MCP namespace"));
+            }
+            if !names.insert(name.clone()) {
+                return Err(Refusal::new("duplicate MCP namespace"));
+            }
+            let result = entry::parse_resolved(&config);
             if let Ok(server) = &result
                 && !destinations.insert(server.identity())
             {
@@ -373,6 +397,10 @@ impl Pack for Catalog {
         }))
     }
 
+    // Keep MCP resource discovery and reads Lua-only, out of both static and
+    // dynamic model offers. Servers may omit sizes, and MCP has no standard
+    // range reads. Let the script decide what to fetch and how much to pass
+    // to the model.
     fn tools(&self) -> Vec<ToolInfo> {
         self.routes
             .get()
