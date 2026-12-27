@@ -113,11 +113,12 @@ pub(super) struct Permit {
 
 impl Permit {
     pub fn finish(self, result: Result<String, ToolError>) -> Result<String, ToolError> {
-        let bytes = match &result {
-            Ok(text) => text.len(),
-            Err(error) => error.message().len(),
-        };
-        if bytes > self.result_bytes {
+        // Remote error bodies are checked before conversion to ToolError.
+        // A small result budget must not mask client-generated diagnostics.
+        if result
+            .as_ref()
+            .is_ok_and(|text| text.len() > self.result_bytes)
+        {
             return Err(oversized(self.result_bytes));
         }
         result
@@ -173,17 +174,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn measure_utf8_bytes_and_discard_oversized_remote_errors() {
+    async fn measure_utf8_bytes_and_preserve_client_diagnostics() {
         let policy = Policy::parse(&json!({"maxResultBytes":2})).unwrap();
         let permit = policy.admit().await.unwrap();
         assert_eq!(permit.finish(Ok("é".into())).unwrap(), "é");
         let permit = policy.admit().await.unwrap();
         assert!(permit.finish(Ok("é!".into())).is_err());
         let permit = policy.admit().await.unwrap();
-        let error = ToolError::new(ToolErrorKind::Backend, "private");
-        assert_eq!(
-            permit.finish(Err(error)).unwrap_err().message(),
-            "MCP result exceeds 2 bytes"
-        );
+        let error = ToolError::new(ToolErrorKind::InvalidArguments, "invalid parameters");
+        assert_eq!(permit.finish(Err(error.clone())).unwrap_err(), error);
     }
 }

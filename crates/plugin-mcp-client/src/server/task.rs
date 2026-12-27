@@ -52,12 +52,16 @@ impl Drop for Pending {
     }
 }
 
-pub(super) async fn call(peer: Peer<RoleClient>, message: ClientRequest) -> Result<String, Error> {
+pub(super) async fn call(
+    peer: Peer<RoleClient>,
+    message: ClientRequest,
+    limit: usize,
+) -> Result<String, Error> {
     let task = match request(&peer, message, options())
         .await
         .map_err(|e| make_service_error(&e))?
     {
-        ServerResult::CallToolResult(result) => return render(result, Format::Structured),
+        ServerResult::CallToolResult(result) => return render(result, Format::Structured, limit),
         ServerResult::CreateTaskResult(result) => result.task,
         ServerResult::InputRequiredResult(_) => {
             return Err(failed("MCP task requires interactive input"));
@@ -108,7 +112,7 @@ pub(super) async fn call(peer: Peer<RoleClient>, message: ClientRequest) -> Resu
         pending.active = !detail.status().is_terminal();
         match detail.payload {
             TaskPayload::Working => interval = detail.task.poll_interval_ms,
-            TaskPayload::Completed { result } => return finish(result, &pending.id),
+            TaskPayload::Completed { result } => return finish(result, &pending.id, limit),
             TaskPayload::Failed { .. } => return Err(failed("the MCP task failed")),
             TaskPayload::Cancelled => return Err(failed("the MCP task was cancelled")),
             TaskPayload::InputRequired { .. } => {
@@ -119,7 +123,7 @@ pub(super) async fn call(peer: Peer<RoleClient>, message: ClientRequest) -> Resu
     }
 }
 
-fn finish(result: JsonObject, id: &str) -> Result<String, Error> {
+fn finish(result: JsonObject, id: &str, limit: usize) -> Result<String, Error> {
     let result: CallToolResult = serde_json::from_value(Value::Object(result))
         .map_err(|_| failed("invalid completed MCP tool result"))?;
     if result
@@ -142,7 +146,7 @@ fn finish(result: JsonObject, id: &str) -> Result<String, Error> {
             "MCP task answer contained a private task identifier",
         ));
     }
-    super::render_answer(result, text, Format::Structured)
+    super::render_answer(result, text, Format::Structured, limit)
 }
 
 fn contains_id(value: &Value, id: &str) -> bool {
@@ -164,11 +168,11 @@ mod tests {
     #[test]
     fn inspect_decoded_answers_not_the_generated_json_keys() {
         let result = json!({"content":[{"type":"text","text":"done"}]});
-        assert!(finish(result.as_object().unwrap().clone(), "text").is_ok());
+        assert!(finish(result.as_object().unwrap().clone(), "text", 1024).is_ok());
         let id = "private\"key\\with-escapes";
         for is_error in [true, false] {
             let result = json!({"content":[],"isError":is_error,"structuredContent":{"data":[id]}});
-            let error = finish(result.as_object().unwrap().clone(), id).unwrap_err();
+            let error = finish(result.as_object().unwrap().clone(), id, 1024).unwrap_err();
             assert_eq!(
                 error.message(),
                 "MCP task answer contained a private task identifier"

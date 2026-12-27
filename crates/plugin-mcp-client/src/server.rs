@@ -884,9 +884,13 @@ pub(crate) enum Format {
     Task,
 }
 
-fn output(response: Result<ServerResult, ServiceError>, format: Format) -> Result<String, Error> {
+fn output(
+    response: Result<ServerResult, ServiceError>,
+    format: Format,
+    limit: usize,
+) -> Result<String, Error> {
     match response.map_err(|e| make_service_error(&e))? {
-        ServerResult::CallToolResult(result) => render(result, format),
+        ServerResult::CallToolResult(result) => render(result, format, limit),
         _ => Err(Error::new(
             ErrorCode::Backend,
             "the MCP server answered a tool call with something other than a tool result",
@@ -897,9 +901,9 @@ fn output(response: Result<ServerResult, ServiceError>, format: Format) -> Resul
 /// Joins a result's text blocks, embedded text resources, and placeholders
 /// with blank lines (or `structured_content` when `content` is empty). An
 /// `is_error` result becomes a backend error that carries the server's text.
-fn render(result: CallToolResult, format: Format) -> Result<String, Error> {
+fn render(result: CallToolResult, format: Format, limit: usize) -> Result<String, Error> {
     let text = render_text(&result, format);
-    render_answer(result, text, format)
+    render_answer(result, text, format, limit)
 }
 
 fn render_text(result: &CallToolResult, format: Format) -> String {
@@ -946,7 +950,15 @@ fn render_text(result: &CallToolResult, format: Format) -> String {
     }
 }
 
-fn render_answer(result: CallToolResult, text: String, format: Format) -> Result<String, Error> {
+fn render_answer(
+    result: CallToolResult,
+    text: String,
+    format: Format,
+    limit: usize,
+) -> Result<String, Error> {
+    if text.len() > limit {
+        return Err(crate::policy::oversized(limit));
+    }
     if result.is_error == Some(true) {
         let message = if text.trim().is_empty() {
             "the MCP tool reported an error and gave no text".to_owned()
@@ -964,11 +976,8 @@ fn render_answer(result: CallToolResult, text: String, format: Format) -> Result
                 fields.insert("structuredContent".into(), data);
             }
             let encoded = Value::Object(fields).to_string();
-            if encoded.len() > runvil_plugin_sdk::sys::RV_MAX_RESULT {
-                return Err(Error::new(
-                    ErrorCode::Backend,
-                    "structured MCP result exceeds the result size limit",
-                ));
+            if encoded.len() > limit {
+                return Err(crate::policy::oversized(limit));
             }
             Ok(encoded)
         }
@@ -1039,13 +1048,14 @@ impl Dispatch {
         let message = ClientRequest::CallToolRequest(CallToolRequest::new(
             CallToolRequestParams::new(name).with_arguments(arguments),
         ));
-        self.execute(|peer, _| async move {
+        self.execute(|peer, limit| async move {
             if matches!(format, Format::Task) {
-                return task::call(peer, message).await;
+                return task::call(peer, message, limit).await;
             }
             output(
                 request(&peer, message, PeerRequestOptions::no_options()).await,
                 format,
+                limit,
             )
         })
         .await
@@ -1300,10 +1310,10 @@ mod tests {
             }))
             .unwrap();
             assert_eq!(
-                render(result.clone(), Format::Text).unwrap(),
+                render(result.clone(), Format::Text, 1024).unwrap(),
                 data.to_string()
             );
-            let encoded = render(result, Format::Structured).unwrap();
+            let encoded = render(result, Format::Structured, 1024).unwrap();
             assert_eq!(
                 serde_json::from_str::<Value>(&encoded).unwrap(),
                 json!({"text":"", "structuredContent":data})
@@ -1314,9 +1324,11 @@ mod tests {
         }))
         .unwrap();
         for format in [Format::Text, Format::Structured] {
-            let error = render(failure.clone(), format).unwrap_err();
+            let error = render(failure.clone(), format, 6).unwrap_err();
             assert_eq!(error.kind(), ErrorCode::Backend);
             assert_eq!(error.message(), "failed");
+            let limited = render(failure.clone(), format, 5).unwrap_err();
+            assert_eq!(limited.message(), "MCP result exceeds 5 bytes");
         }
     }
 
@@ -1348,7 +1360,7 @@ mod tests {
                 "fixture-secret",
                 Some(serde_json::json!({"key":"fixture-secret"})),
             );
-            let error = output(Err(ServiceError::McpError(rpc)), Format::Text).unwrap_err();
+            let error = output(Err(ServiceError::McpError(rpc)), Format::Text, 1).unwrap_err();
             assert_eq!(error.kind(), kind);
             assert!(error.message().contains(detail));
             assert!(!error.message().contains("fixture-secret"));

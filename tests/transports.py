@@ -675,14 +675,15 @@ return "done"
 
     def test_call_timeout_releases_server_capacity_for_the_next_operation(self):
         self.script("""\
-local ok = pcall(tools.call, "mcp/remote__greet")
+local ok, err = pcall(tools.call, "mcp/remote__greet")
 assert(not ok)
-return tools.call("mcp/remote__other")
+return err.message .. " " .. tools.call("mcp/remote__other")
 """)
         with http_server() as server:
             self.configure(server, callTimeout=1, maxConcurrentCalls=1)
             server.stall_once = "tools/call"
             answer = self.invoke("--workspace", "prompts", "client.md", "--plugin", LIB)
+            self.assertIn("did not finish within 1 second", answer)
             self.assertIn("hello from http", answer)
             calls = [r["params"]["name"] for r in server.requests if r["method"] == "tools/call"]
             self.assertEqual(calls, ["greet", "other"])
@@ -982,7 +983,7 @@ return messages[#messages].content
         for method in ("server/discover", "tools/list", "tools/call"):
             with self.subTest(method=method), http_server() as server:
                 server.challenge_method = method
-                self.configure(server)
+                self.configure(server, maxResultBytes=1)
                 error = self.invoke("--workspace", "prompts", "client.md", "--plugin", LIB, success=False)
                 self.assertIn("credentials and granted permissions", error)
                 self.assertNotIn("fixture-private-realm", error)

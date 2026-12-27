@@ -224,7 +224,7 @@ These optional integer settings go on a server entry in the JSON file. Embedding
 - `callTimeout`: 1 to 86,400 seconds per dispatched operation. Default 300. Queueing and connection recovery can add waiting time. The Host can stop a run earlier.
 - `maxConcurrentCalls`: 1 to 65,535 active operations shared by all runs using the server, including Lua helpers. Omit it to keep the transport's own concurrency behavior.
 - `queueCapacity`: 0 to 65,535 waiting calls. Requires `maxConcurrentCalls` and defaults to 0. The example admits four active calls and eight waiting calls. A thirteenth call fails as busy before dispatch.
-- `maxResultBytes`: 1 to 16,777,216 bytes. Default 16 MiB. Counts UTF-8 text or the encoded JSON result, not tokens or network traffic. An oversized answer fails the call instead of returning truncated data. The server may already have completed the operation.
+- `maxResultBytes`: 1 to 16,777,216 bytes. Default 16 MiB. Counts UTF-8 text, including a remote tool's error text, or the encoded JSON result. Client diagnostics such as authorization challenges remain readable. This is a result limit, not a limit on network traffic. An oversized answer fails the call instead of returning truncated data. The server may already have completed the operation.
 
 Limits apply to live calls. Replay uses the recorded answers. A bad setting makes that server unavailable, with its reason reported if all selected servers fail.
 
