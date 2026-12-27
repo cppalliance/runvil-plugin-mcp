@@ -1,16 +1,18 @@
 //! Execution limits live with the configured server, across runs and reconnects.
 //! They affect live work, not destination identity or recorded catalogs.
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use runvil_plugin_sdk::{ToolError, ToolErrorKind, sys::RV_MAX_RESULT};
 use serde_json::Value;
-use std::{sync::Arc, time::Duration};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-pub(super) const DEFAULT_STARTUP: Duration = Duration::from_mins(2);
+pub(crate) const DEFAULT_STARTUP: Duration = Duration::from_mins(2);
 const DEFAULT_CALL: Duration = Duration::from_mins(5);
 
 #[derive(Debug)]
-pub(super) struct Policy {
+pub(crate) struct Policy {
     pub startup: Duration,
     call: Duration,
     result_bytes: usize,
@@ -35,7 +37,7 @@ impl Default for Policy {
 }
 
 impl Policy {
-    pub(super) fn parse(entry: &Value) -> Result<Self, &'static str> {
+    pub(crate) fn parse(entry: &Value) -> Result<Self, &'static str> {
         let mut policy = Self::default();
         let seconds = |value: &Value| value.as_u64().filter(|v| (1..=86_400).contains(v));
         if let Some(value) = entry.get("startupTimeout") {
@@ -77,7 +79,7 @@ impl Policy {
         Ok(policy)
     }
 
-    pub(super) async fn admit(&self) -> Result<Permit, ToolError> {
+    pub(crate) async fn admit(&self) -> Result<Permit, ToolError> {
         let permits = if let Some(gate) = &self.gate {
             let admitted = gate.admitted.clone().try_acquire_owned().map_err(|_| {
                 ToolError::new(
@@ -105,14 +107,14 @@ impl Policy {
 
 /// Move both permits into the operation. Dropping a queued, failed or
 /// cancelled call releases its capacity, including on runtime shutdown.
-pub(super) struct Permit {
-    pub deadline: Duration,
-    pub result_bytes: usize,
+pub(crate) struct Permit {
+    pub(crate) deadline: Duration,
+    pub(crate) result_bytes: usize,
     _permits: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
 }
 
 impl Permit {
-    pub fn finish(self, result: Result<String, ToolError>) -> Result<String, ToolError> {
+    pub(crate) fn finish(self, result: Result<String, ToolError>) -> Result<String, ToolError> {
         // Remote error bodies are checked before conversion to ToolError.
         // A small result budget must not mask client-generated diagnostics.
         if result
@@ -125,7 +127,7 @@ impl Permit {
     }
 }
 
-pub(super) fn oversized(limit: usize) -> ToolError {
+pub(crate) fn oversized(limit: usize) -> ToolError {
     ToolError::new(
         ToolErrorKind::Backend,
         format!("MCP result exceeds {limit} bytes"),

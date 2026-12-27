@@ -1,11 +1,14 @@
 //! Resolve original MCP names against the run's frozen, permitted tools.
-use crate::catalog::{Routes, RunCatalog};
-use runvil_plugin_sdk::{LuaError, LuaKind, LuaPrelude, LuaValue, drop_userdata, sys::*};
-use std::{
-    collections::BTreeSet,
-    ffi::c_void,
-    sync::{Arc, OnceLock},
+use std::collections::BTreeSet;
+use std::ffi::c_void;
+use std::sync::{Arc, OnceLock};
+
+use runvil_plugin_sdk::sys::{
+    RV_ERR_MISUSE, RvCx, RvLua, RvMethod, RvStatus, RvStr, RvUserdataType, RvValue,
 };
+use runvil_plugin_sdk::{LuaError, LuaKind, LuaPrelude, LuaValue, drop_userdata};
+
+use crate::catalog::{Routes, RunCatalog};
 
 struct Index {
     pack: String,
@@ -101,7 +104,7 @@ static TYPE: Type = Type(RvUserdataType {
     drop_fn: Some(drop_userdata::<Index>),
 });
 
-pub(super) fn install<'a>(
+pub(crate) fn install<'a>(
     lua: &LuaPrelude<'a>,
     env: LuaValue<'a>,
     id: &str,

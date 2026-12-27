@@ -1,7 +1,8 @@
 //! Prompt messages are data. The Lua author chooses which blocks to use
 //! and whether any of them should be added to a model conversation.
 
-use super::{MAX_ITEMS, failed, invalid, record, resources};
+use std::collections::HashMap;
+
 use rmcp::model::{
     ArgumentInfo, CompleteRequestParams, CompletionContext, CompletionInfo, ContentBlock,
     GetPromptRequestParams, GetPromptResult, Prompt, Reference,
@@ -9,7 +10,8 @@ use rmcp::model::{
 use runvil_plugin_sdk::ToolError;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+
+use super::{MAX_ITEMS, failed, invalid, record, resources};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

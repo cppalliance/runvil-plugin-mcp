@@ -591,6 +591,15 @@ fn only_file_configuration_expands_variables() {
     }
     let local = json!({"command":"python", "cwd":std::env::current_dir().unwrap()});
     assert!(entry::parse(&local, entry::Source::Resolved).is_err());
+
+    let no_cwd = json!({"command":std::env::current_exe().unwrap()});
+    assert!(entry::parse(&no_cwd, entry::Source::File(&vars)).is_ok());
+    assert_eq!(
+        entry::parse(&no_cwd, entry::Source::Resolved)
+            .err()
+            .unwrap(),
+        "resolved MCP entry requires cwd"
+    );
 }
 
 #[test]

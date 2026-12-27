@@ -6,24 +6,24 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Profile {
+pub(crate) struct Profile {
     protocol_version: ProtocolVersion,
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<String>,
     tool_count: usize,
-    pub(super) capabilities: Capabilities,
+    pub(crate) capabilities: Capabilities,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Capabilities {
+pub(crate) struct Capabilities {
     tools: bool,
     list_changed: bool,
-    pub(super) resources: bool,
-    pub(super) prompts: bool,
-    pub(super) completions: bool,
+    pub(crate) resources: bool,
+    pub(crate) prompts: bool,
+    pub(crate) completions: bool,
     // Omit the field when restoring profiles from before task support.
     #[serde(skip_serializing_if = "Option::is_none")]
     tasks: Option<bool>,
@@ -46,7 +46,7 @@ fn label(value: &str) -> bool {
     !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
 }
 
-pub(super) fn supports_tasks(info: &ServerPeerInfo) -> bool {
+pub(crate) fn supports_tasks(info: &ServerPeerInfo) -> bool {
     !info.protocol_version.has_initialize()
         && info.capabilities.tools.is_some()
         && info
@@ -58,7 +58,7 @@ pub(super) fn supports_tasks(info: &ServerPeerInfo) -> bool {
 }
 
 impl Profile {
-    pub(super) fn new(info: &ServerPeerInfo, tool_count: usize) -> Self {
+    pub(crate) fn new(info: &ServerPeerInfo, tool_count: usize) -> Self {
         let implementation = info.server_info.as_ref();
         Self {
             protocol_version: info.protocol_version.clone(),
@@ -78,11 +78,11 @@ impl Profile {
         }
     }
 
-    pub(super) fn tasks(&self) -> bool {
+    pub(crate) fn tasks(&self) -> bool {
         self.capabilities.tasks == Some(true)
     }
 
-    pub(super) fn valid(&self, tools: usize) -> bool {
+    pub(crate) fn valid(&self, tools: usize) -> bool {
         self.tool_count == tools
             && ProtocolVersion::KNOWN_VERSIONS.contains(&self.protocol_version)
             && self.name.as_deref().is_none_or(label)

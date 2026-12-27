@@ -205,7 +205,7 @@ In Runvil Agent, use `runvil auth` to manage MCP Servers. Set `RUNVIL_MCP_CONFIG
 
 Each entry uses either `url` for Streamable HTTP or `command` for stdio. Supply local arguments as an `args` array of strings, an optional working directory as `cwd`, and child environment variables as an `env` object of strings. The child starts with a cleared environment. On Windows specify an executable ending in .exe. HTTP redirects are disabled. Leave protocol headers, including `Mcp-Param-*`, to the client.
 
-File entries expand `${env:NAME}` and `${userHome}` at load. Embedding applications can supply already resolved entries in `mcpResolvedServers` with literal values and absolute executable and working directory paths. Use each name and destination only once. Restart a running Agent daemon after changing its server configuration.
+File entries expand `${env:NAME}` and `${userHome}` at load, and default a stdio entry's `cwd` to the process working directory. Embedding applications can supply already resolved entries in `mcpResolvedServers` with literal values and, for stdio entries, both an absolute executable path and an explicit absolute `cwd`. Use each name and destination only once. Restart a running Agent daemon after changing its server configuration.
 
 In the workspace's `runvil.toml`, select the servers this workspace may use:
 

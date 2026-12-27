@@ -2,7 +2,7 @@
 
 Use this Plugin as a linked dependency with default features disabled or build the exported dynamic library with `cargo build --release`. The SDK lives in the sibling `runvil-plugin-api` checkout. Load exactly one MCP implementation per Plugin set.
 
-Supply `mcpServers` in the application credentials at load for file-based configuration (which expands `${env:NAME}` and `${userHome}`), or `mcpResolvedServers` for already-resolved KeyStore entries (literal values and absolute executable paths).
+Supply `mcpServers` in the application credentials at load for file-based configuration (which expands `${env:NAME}` and `${userHome}`, and defaults a stdio entry's `cwd` to the process working directory), or `mcpResolvedServers` for already-resolved KeyStore entries (literal values, absolute executable paths, and an explicit absolute `cwd` for stdio entries).
 
 Attach with `{}` to inherit all servers, `{"servers":["notes"]}` to select namespaces, or `{"servers":[]}` to select none. A server connects or launches when a Host that selects it begins a run. Later Hosts share that connection. With `mcpDeferred` set to true, startup waits for live use so restoring a catalog stays offline.
 
