@@ -1,19 +1,23 @@
-//! Opt in on one Lua operation, not on the shared peer. Keep task IDs on
-//! this peer: a server may treat them as bearer credentials.
+//! Only submission sends tools/call. A recovered job starts at tasks/get.
+//! A remote ID is private to the peer or its encrypted receipt.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use rmcp::model::{
     CallToolResult, CancelTaskParams, CancelTaskRequest, ClientCapabilities, ClientRequest,
     GetTaskParams, GetTaskRequest, JsonObject, RequestMetaObject, ServerResult, TASKS_EXTENSION_ID,
-    TaskPayload, TaskStatus,
+    Task, TaskPayload, TaskStatus,
 };
 use rmcp::service::{Peer, PeerRequestOptions, RoleClient};
 use runvil_plugin_sdk::{ToolError as Error, ToolErrorKind as ErrorCode};
 use serde_json::Value;
 use tokio::runtime::Handle;
 
-use super::dispatch::{Format, make_service_error, render, render_answer, render_text, request};
+use super::dispatch::{
+    Dispatch, Format, make_service_error, render, render_answer, render_text, request, tool_request,
+};
+use crate::receipt::{Lease, Receipt, now_ms};
 
 fn options() -> PeerRequestOptions {
     let mut caps = ClientCapabilities::default();
@@ -34,19 +38,21 @@ struct Pending {
     peer: Peer<RoleClient>,
     id: String,
     active: bool,
-    runtime: Handle,
+    cancel_on_drop: Option<Handle>,
 }
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        if self.active {
+        if self.active
+            && let Some(runtime) = &self.cancel_on_drop
+        {
             let peer = self.peer.clone();
             let cancel = ClientRequest::CancelTaskRequest(CancelTaskRequest::new(
                 CancelTaskParams::new(std::mem::take(&mut self.id)),
             ));
             // Acknowledgment is cooperative, not proof that the work stopped.
             // Never delay return from the caller's timeout or abort.
-            self.runtime.spawn(async move {
+            runtime.spawn(async move {
                 let _ =
                     tokio::time::timeout(Duration::from_secs(5), request(&peer, cancel, options()))
                         .await;
@@ -55,12 +61,57 @@ impl Drop for Pending {
     }
 }
 
-pub(super) async fn call(
+pub(crate) struct Storage {
+    pub(crate) dir: PathBuf,
+    pub(crate) server: String,
+    pub(crate) binding: [u8; 32],
+}
+
+fn expiry(task: &Task) -> Result<u64, Error> {
+    const DAY_MS: u64 = 86_400_000;
+    let created = task
+        .created_at
+        .parse::<jiff::Timestamp>()
+        .ok()
+        .and_then(|t| u64::try_from(t.as_millisecond()).ok())
+        .ok_or_else(|| failed("invalid MCP task creation time"))?;
+    let now = now_ms()?;
+    let lifetime = task.ttl_ms.unwrap_or(DAY_MS).min(DAY_MS);
+    Ok(created.min(now).saturating_add(lifetime))
+}
+
+pub(crate) async fn submit(
+    dispatch: Dispatch,
+    name: String,
+    arguments: JsonObject,
+    storage: Option<Storage>,
+) -> Result<String, Error> {
+    dispatch
+        .execute(|peer, limit| submit_once(peer, name, arguments, storage, limit))
+        .await
+}
+
+async fn submit_once(
     peer: Peer<RoleClient>,
-    message: ClientRequest,
+    name: String,
+    arguments: JsonObject,
+    storage: Option<Storage>,
     limit: usize,
 ) -> Result<String, Error> {
-    let task = match request(&peer, message, options())
+    // Fail a bad storage configuration or an inadequate result budget
+    // before submitting any work. Immediate results release the reservation.
+    let reservation = if let Some(storage) = storage {
+        let lease = tokio::task::block_in_place(|| Lease::reserve(&storage.dir))?;
+        let answer = serde_json::json!({"reference":lease.reference()}).to_string();
+        if answer.len() > limit {
+            return Err(crate::policy::oversized(limit));
+        }
+        Some((storage, lease, answer))
+    } else {
+        None
+    };
+    let message = tool_request(name.clone(), arguments);
+    let mut task = match request(&peer, message, options())
         .await
         .map_err(|e| make_service_error(&e))?
     {
@@ -79,9 +130,9 @@ pub(super) async fn call(
     }
     let mut pending = Pending {
         peer,
-        id: task.task_id,
+        id: std::mem::take(&mut task.task_id),
         active: !task.status.is_terminal(),
-        runtime: Handle::current(),
+        cancel_on_drop: Some(Handle::current()),
     };
     match task.status {
         TaskStatus::Failed => return Err(failed("the MCP task failed")),
@@ -90,11 +141,74 @@ pub(super) async fn call(
         TaskStatus::Working | TaskStatus::Completed => {}
         _ => return Err(failed("unknown MCP task status")),
     }
-    let mut interval = task.poll_interval_ms;
+    let interval = task.poll_interval_ms.unwrap_or(1000);
+    if let Some((storage, mut lease, answer)) = reservation {
+        let expires_ms = expiry(&task)?;
+        if expires_ms <= now_ms()? {
+            return Err(failed("MCP task receipt expired"));
+        }
+        let receipt = Receipt {
+            id: pending.id.clone(),
+            server: storage.server,
+            tool: name,
+            binding: storage.binding,
+            expires_ms,
+            poll_ms: interval,
+            completed: !pending.active,
+        };
+        tokio::task::block_in_place(|| lease.save(&receipt)).map_err(|_| {
+            failed("MCP job accepted but receipt save failed; check remote state before retrying")
+        })?;
+        pending.cancel_on_drop = None;
+        return Ok(answer);
+    }
+    poll(pending, interval, limit, None).await
+}
+
+pub(crate) async fn resume(
+    dispatch: Dispatch,
+    lease: Lease,
+    receipt: Receipt,
+) -> Result<String, Error> {
+    dispatch
+        .execute(|peer, limit| {
+            let pending = Pending {
+                peer,
+                id: receipt.id,
+                active: !receipt.completed,
+                // A later run can keep polling after a timeout or interruption.
+                cancel_on_drop: None,
+            };
+            poll(
+                pending,
+                receipt.poll_ms,
+                limit,
+                Some((lease, receipt.expires_ms)),
+            )
+        })
+        .await
+}
+
+async fn poll(
+    mut pending: Pending,
+    mut interval: u64,
+    limit: usize,
+    mut stored: Option<(Lease, u64)>,
+) -> Result<String, Error> {
     loop {
         // A completed seed still requires one tasks/get for the answer.
-        if pending.active {
-            tokio::time::sleep(Duration::from_millis(interval.unwrap_or(1000).max(100))).await;
+        let mut delay = if pending.active { interval.max(100) } else { 0 };
+        if let Some((_, expires)) = &stored {
+            delay = delay.min(expires.saturating_sub(now_ms()?));
+        }
+        if delay != 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        if let Some((lease, expires)) = &mut stored
+            && *expires <= now_ms()?
+        {
+            tokio::task::block_in_place(|| lease.remove())?;
+            return Err(failed("MCP task receipt expired"));
         }
         let poll = ClientRequest::GetTaskRequest(GetTaskRequest::new(GetTaskParams::new(
             pending.id.clone(),
@@ -113,8 +227,15 @@ pub(super) async fn call(
             return Err(failed("MCP task response did not match the request"));
         }
         pending.active = !detail.status().is_terminal();
+        if let Some((lease, expires)) = &mut stored {
+            if pending.active {
+                *expires = (*expires).min(expiry(&detail.task)?);
+            } else {
+                tokio::task::block_in_place(|| lease.remove())?;
+            }
+        }
         match detail.payload {
-            TaskPayload::Working => interval = detail.task.poll_interval_ms,
+            TaskPayload::Working => interval = detail.task.poll_interval_ms.unwrap_or(1000),
             TaskPayload::Completed { result } => return finish(result, &pending.id, limit),
             TaskPayload::Failed { .. } => return Err(failed("the MCP task failed")),
             TaskPayload::Cancelled => return Err(failed("the MCP task was cancelled")),

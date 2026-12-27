@@ -183,6 +183,30 @@ Pass `arguments` as with `mcp/structured`. The result has the same `text` and op
 
 The task ID stays inside the live exchange. Replay uses the recorded answer rather than submitting or polling again. A stopped process cannot resume a pending task through this helper. Failed, cancelled or interactive tasks raise a tool error. On timeout or abandonment with a known active task, the client makes a best-effort `tasks/cancel` request. Cancellation is not a rollback. Check remote state before repeating a write.
 
+## Pick up a job in a new run
+
+For a job that may outlive Agent, set `RUNVIL_MCP_TASK_DIR` before starting Agent. Choose an absolute path to a dedicated private directory outside prompt directories and mounted workdirs. Agent can create the last directory under an existing parent. Use mode 0700 on Unix or a parent with a private inherited ACL on Windows. Keep the directory and its key together and private. Give each trusted user their own directory and Agent process. The remote server must retain jobs across connections.
+
+First, submit once from Lua. Save the local reference printed by this run. An immediate answer has `text` and optional `structuredContent` instead.
+
+```lua
+if not tools.get("mcp/start_task") then return "Task storage unavailable" end
+local job = tools.call("mcp/start_task", {server="remote", tool="greet"})
+if job.reference then return job.reference end
+return job.text
+```
+
+In a **new run**, pass the saved reference as text input. Use the same workspace (or standalone mode), directory, server, tool definition and credentials.
+
+```lua
+local answer = tools.call("mcp/resume_task", {reference=args.text})
+return answer.text
+```
+
+Resuming checks current permissions and only polls `tasks/get`. Each operation uses its own concurrency slot and call timeout. After a polling timeout or interruption, use the same reference again. One process can poll a reference at a time. A terminal reply retires the reference, including when the answer fails validation. Record the answer for offline replay. Replay uses recorded results without opening the store or contacting the server.
+
+Only the local reference reaches Lua and the journal. The Plugin encrypts the remote ID in the private directory. A receipt expires at the earlier of the server's initial lifetime and 24 hours from creation. Expired receipts are cleaned up on access and during later submissions. The directory holds up to 256 receipts. Losing the directory, its key or the reference can prevent recovery. If submission was interrupted before a reference was returned, check the server before submitting again. Starting another task can duplicate the work.
+
 ## Configure and select servers
 
 In Runvil Agent, use `runvil auth` to manage MCP Servers. Set `RUNVIL_MCP_CONFIG` to use a JSON file instead of the KeyStore. For example:
@@ -218,7 +242,7 @@ Omit the section to inherit all enabled servers. Use `servers = []` to select no
 
 ## Set execution limits per server
 
-These optional integer settings go on a server entry in the JSON file. Embedding Hosts can also pass them in `mcpResolvedServers`. Agent's KeyStore currently supplies the transport settings only. The workspace selects servers; the application controls their limits.
+In `runvil auth`, open **MCP Servers**, expand **Execution limits** for the server, and save your changes. Leave fields blank for defaults. Restart a running daemon to load the saved settings. If your Agent predates these controls, use `RUNVIL_MCP_CONFIG` with the optional integers alongside `url` or `command` as shown above. Embedding Hosts can pass the same fields in `mcpResolvedServers`. The workspace selects servers; the application controls their limits.
 
 - `startupTimeout`: 1 to 86,400 seconds per startup attempt, catalog refresh or subscription setup. Default 120.
 - `callTimeout`: 1 to 86,400 seconds per dispatched operation. Default 300. Queueing and connection recovery can add waiting time. The Host can stop a run earlier.

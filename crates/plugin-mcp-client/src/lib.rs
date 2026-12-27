@@ -6,6 +6,7 @@ mod plugin;
 mod policy;
 mod prelude;
 mod profile;
+mod receipt;
 mod script;
 mod server;
 

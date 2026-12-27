@@ -6,10 +6,37 @@ use runvil_plugin_sdk::{ToolError, ToolErrorKind, ToolInfo};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::catalog::{Route, RunCatalog};
+use super::{Helper, failed, invalid};
+use crate::catalog::{Access, Route, RunCatalog, unavailable};
+use crate::profile;
+use crate::receipt::Lease;
+use crate::server::{Dispatch, Format, task};
 
 pub(super) const NAME: &str = "structured";
 pub(super) const TASK: &str = "task";
+pub(super) const START: &str = "start_task";
+pub(super) const RESUME: &str = "resume_task";
+
+pub(super) fn start_definition() -> ToolInfo {
+    let mut tool = definition();
+    tool.name = START.into();
+    tool.description = "Submit once from Lua. Return an immediate answer or a local reference for mcp/resume_task.".into();
+    tool
+}
+
+pub(super) fn resume_definition() -> ToolInfo {
+    ToolInfo::new(
+        RESUME,
+        "Poll an existing MCP job from Lua using its local reference.",
+        json!({
+            "type":"object",
+            "properties":{"reference":{"type":"string","pattern":"^[0-9a-f]{32}$"}},
+            "required":["reference"],
+            "additionalProperties":false
+        }),
+    )
+    .with_structured_output(true)
+}
 
 pub(super) fn task_definition() -> ToolInfo {
     let mut tool = definition();
@@ -66,7 +93,7 @@ pub(super) fn resolve<'a>(
                 "unknown or unavailable MCP namespace or tool",
             )
         })?;
-    if helper == TASK
+    if helper != NAME
         && !snapshot
             .profiles
             .get(&route.namespace)
@@ -78,6 +105,91 @@ pub(super) fn resolve<'a>(
         ));
     }
     Ok((route, request.arguments))
+}
+
+async fn dispatch(access: &Access, route: &Route, tasks: bool) -> Result<Dispatch, ToolError> {
+    access
+        .dispatch(&route.namespace, &route.identity, |ready| {
+            (!tasks
+                || ready
+                    .peer
+                    .peer_info()
+                    .is_some_and(|info| profile::supports_tasks(&info)))
+                && ready
+                    .catalog
+                    .get(&route.name)
+                    .is_some_and(|info| info.input_schema == route.tool.input_schema)
+        })
+        .await
+}
+
+pub(super) async fn call(
+    access: &Access,
+    snapshot: &RunCatalog,
+    helper: Helper,
+    args: &str,
+) -> Result<String, ToolError> {
+    let directory = || {
+        access
+            .servers
+            .receipt_dir
+            .clone()
+            .ok_or_else(|| failed("MCP task storage is disabled"))
+    };
+    if matches!(helper, Helper::ResumeTask) {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Resume {
+            reference: String,
+        }
+        let request: Resume = serde_json::from_str(args)
+            .map_err(|_| invalid("expected a local MCP task reference"))?;
+        let dir = directory()?;
+        let runtime = access.servers.runtime.as_ref().ok_or_else(unavailable)?;
+        let (lease, receipt) = runtime
+            .spawn_blocking(move || Lease::open(&dir, &request.reference))
+            .await
+            .map_err(|_| failed("could not open MCP task receipt"))??;
+        let route = snapshot
+            .lookup(&receipt.server, &receipt.tool)
+            .ok_or_else(unavailable)?;
+        if !snapshot
+            .profiles
+            .get(&receipt.server)
+            .is_some_and(|p| p.tasks())
+            || receipt.binding != access.task_binding(route)?
+        {
+            return Err(unavailable());
+        }
+        return task::resume(dispatch(access, route, true).await?, lease, receipt).await;
+    }
+
+    let (route, arguments) = resolve(snapshot, helper.name(), args)?;
+    if matches!(helper, Helper::Structured) {
+        return dispatch(access, route, false)
+            .await?
+            .call(route.name.clone(), arguments, Format::Structured)
+            .await;
+    }
+    let storage = if matches!(helper, Helper::StartTask) {
+        if !snapshot.has_helper(RESUME) {
+            return Err(failed("MCP task resumption is unavailable"));
+        }
+        Some(task::Storage {
+            dir: directory()?,
+            server: route.namespace.clone(),
+            binding: access.task_binding(route)?,
+        })
+    } else {
+        None
+    };
+    task::submit(
+        dispatch(access, route, true).await?,
+        route.name.clone(),
+        arguments,
+        storage,
+    )
+    .await
 }
 
 #[cfg(test)]

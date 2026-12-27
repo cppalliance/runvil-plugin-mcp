@@ -4,7 +4,7 @@ mod dispatch;
 mod http;
 mod listing;
 mod session;
-mod task;
+pub(crate) mod task;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -37,6 +37,8 @@ pub(crate) struct Servers {
     pub(crate) connections: BTreeMap<String, Server>,
     pub(crate) runtime: Option<Handle>,
     pub(crate) deferred: bool,
+    pub(crate) receipt_dir: Option<std::path::PathBuf>,
+    pub(crate) task_bindings: BTreeMap<String, [u8; 32]>,
 }
 
 impl Servers {

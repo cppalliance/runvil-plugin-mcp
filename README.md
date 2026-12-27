@@ -8,6 +8,8 @@ Attach with `{}` to inherit all servers, `{"servers":["notes"]}` to select names
 
 Both HTTP and stdio connections try 2026-07-28 discovery first and fall back to legacy `initialize` automatically. A run freezes the permitted tools and routes. See [the authoring reference](docs/plugin-mcp.md).
 
+For job recovery in a new run, the Host can supply `mcpTaskDirectory` in the startup credentials and a stable `taskScope` string when attaching each workspace. Choose a dedicated absolute directory per trusted user, outside mounted workdirs. The Plugin keeps an encryption key and bounded, encrypted task receipts there. Scope, server, credentials and tool schema must match on resume. In Agent, set `RUNVIL_MCP_TASK_DIR` before launch. See [the Lua workflow](docs/plugin-mcp.md#pick-up-a-job-in-a-new-run).
+
 The transport and result conversion code builds on the original Rust client in `runvil-core/crates/plugin-mcp` under the [Boost Software License](LICENSE).
 
 ## Verification
@@ -21,3 +23,5 @@ The fixtures exercise 2024-11-05 over stdio, the March, June and November 2025 r
 For an upgrade check, keep the sibling Agent binary as the baseline or set `RUNVIL_TEST_BASELINE_AGENT` to its path. Set `RUNVIL_TEST_LINKED_AGENT` to a second Agent executable built with this checkout linked in. CI builds the same pinned Agent revision twice, using [a Cargo patch](.github/linked-agent.toml) for the second build only. The suite runs live linked tests with that candidate and loads the shared library with the baseline. It compares the two manuals, records with the original bundled plugin, stops both servers, removes the configuration and replays offline with the candidate.
 
 Run `cargo test --locked` for catalog, restore and configuration tests. Build this checkout and the sibling `runvil-agent` checkout with `cargo build --locked`. Run `python tests/transports.py -v` here to exercise the linked client and the exported library against local stdio and Streamable HTTP servers. The tests use a loopback model fixture to inspect static offers and dynamic discovery. They record real tool calls, stop the servers and replay without credentials. No external services are needed.
+
+Set `RUNVIL_TEST_TASK_AGENT` to an Agent executable that passes the private storage configuration and links this Plugin. The transport suite then includes task recovery across process death, workspace isolation, expiry, and replay. The historical Agent used for the upgrade baseline predates this Host option.

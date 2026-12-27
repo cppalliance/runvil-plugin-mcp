@@ -86,6 +86,7 @@ impl ListingBudget {
 pub(crate) struct Access {
     pub(crate) servers: Arc<Servers>,
     pub(crate) allowed: BTreeSet<String>,
+    pub(crate) task_scope: Option<String>,
     pub(crate) inherit_offline: bool,
 }
 
@@ -124,6 +125,7 @@ pub(crate) struct RunCatalog {
     pub(crate) profiles: BTreeMap<String, Profile>,
     pub(crate) targets: BTreeMap<String, String>,
     pub(crate) helpers: Vec<ToolInfo>,
+    pub(crate) task_recovery: bool,
     bytes: usize,
 }
 
@@ -176,6 +178,24 @@ pub(crate) fn unavailable() -> ToolError {
 }
 
 impl Access {
+    pub(crate) fn task_binding(&self, route: &Route) -> Result<[u8; 32], ToolError> {
+        let credentials = self
+            .servers
+            .task_bindings
+            .get(&route.namespace)
+            .ok_or_else(unavailable)?;
+        let owner = (
+            &self.task_scope,
+            &route.namespace,
+            &route.name,
+            &route.tool.input_schema,
+        );
+        let mut binding = Sha256::new();
+        binding.update(credentials);
+        binding.update(serde_json::to_vec(&owner).map_err(|_| unavailable())?);
+        Ok(binding.finalize().into())
+    }
+
     pub(crate) fn start_selected(&self) {
         for server in self
             .allowed
@@ -203,7 +223,10 @@ impl Access {
             );
             futures_util::future::join_all(invalidated.map(|s| s.prepare(true))).await;
         }
-        let mut catalog = RunCatalog::default();
+        let mut catalog = RunCatalog {
+            task_recovery: self.servers.receipt_dir.is_some(),
+            ..RunCatalog::default()
+        };
         let mut failed = Vec::new();
         for namespace in &self.allowed {
             let Some(server) = self.servers.connections.get(namespace) else {

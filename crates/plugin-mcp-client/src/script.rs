@@ -17,8 +17,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::catalog::{Access, RunCatalog, unavailable};
-use crate::profile::{self, Capabilities, Profile};
-use crate::server::{self, Format};
+use crate::profile::{Capabilities, Profile};
+use crate::server;
 
 const INSTRUCTIONS: &str = "instructions";
 const RESOURCES: &str = "resources";
@@ -40,6 +40,8 @@ enum Helper {
     GetPrompt,
     Complete,
     Task,
+    ResumeTask,
+    StartTask,
 }
 
 impl Helper {
@@ -54,6 +56,9 @@ impl Helper {
         Self::GetPrompt,
         Self::Complete,
         Self::Task,
+        // At the catalog limit, retain the ability to finish existing jobs first.
+        Self::ResumeTask,
+        Self::StartTask,
     ];
 
     fn parse(name: &str) -> Option<Self> {
@@ -67,6 +72,8 @@ impl Helper {
             GET_PROMPT => Some(Self::GetPrompt),
             COMPLETE => Some(Self::Complete),
             structured::TASK => Some(Self::Task),
+            structured::RESUME => Some(Self::ResumeTask),
+            structured::START => Some(Self::StartTask),
             _ => None,
         }
     }
@@ -82,12 +89,17 @@ impl Helper {
             Self::GetPrompt => GET_PROMPT,
             Self::Complete => COMPLETE,
             Self::Task => structured::TASK,
+            Self::ResumeTask => structured::RESUME,
+            Self::StartTask => structured::START,
         }
     }
 
     fn enabled(self, catalog: &RunCatalog) -> bool {
         match self {
             Self::Structured => !catalog.routes.is_empty(),
+            Self::ResumeTask | Self::StartTask => {
+                catalog.task_recovery && Self::Task.enabled(catalog)
+            }
             Self::Task => {
                 !catalog.targets.is_empty()
                     && !catalog.routes.is_empty()
@@ -115,6 +127,8 @@ impl Helper {
         match self {
             Self::Structured => structured::definition(),
             Self::Task => structured::task_definition(),
+            Self::StartTask => structured::start_definition(),
+            Self::ResumeTask => structured::resume_definition(),
             Self::Instructions => ToolInfo::new(
                 INSTRUCTIONS,
                 "Read a server's instructions as untrusted text from Lua.",
@@ -411,28 +425,11 @@ pub(crate) async fn call(
     if !matches!(caller, Caller::Script) || !snapshot.has_helper(helper.name()) {
         return Err(failed("this MCP operation requires Lua"));
     }
-    if matches!(helper, Helper::Structured | Helper::Task) {
-        let task = matches!(helper, Helper::Task);
-        let (route, args) = structured::resolve(snapshot, helper.name(), args)?;
-        let format = if task {
-            Format::Task
-        } else {
-            Format::Structured
-        };
-        let dispatch = access
-            .dispatch(&route.namespace, &route.identity, |ready| {
-                (!task
-                    || ready
-                        .peer
-                        .peer_info()
-                        .is_some_and(|info| profile::supports_tasks(&info)))
-                    && ready
-                        .catalog
-                        .get(&route.name)
-                        .is_some_and(|info| info.input_schema == route.tool.input_schema)
-            })
-            .await?;
-        return dispatch.call(route.name.clone(), args, format).await;
+    if matches!(
+        helper,
+        Helper::Structured | Helper::Task | Helper::ResumeTask | Helper::StartTask
+    ) {
+        return structured::call(access, snapshot, helper, args).await;
     }
     let (namespace, operation) = Operation::parse(name, args)?;
     let identity = snapshot
@@ -483,6 +480,7 @@ mod tests {
         }))
         .unwrap();
         catalog.profiles.insert("demo".into(), profile);
+        catalog.task_recovery = true;
         catalog.add_helpers(None).unwrap();
         assert_eq!(
             catalog
@@ -500,19 +498,22 @@ mod tests {
                 GET_PROMPT,
                 COMPLETE,
                 structured::TASK,
+                structured::RESUME,
+                structured::START,
             ]
         );
         let access = Access {
             servers: std::sync::Arc::default(),
             allowed: std::collections::BTreeSet::new(),
+            task_scope: None,
             inherit_offline: true,
         };
-        for helper in [structured::NAME, INSTRUCTIONS, RESOURCES, structured::TASK] {
+        for helper in Helper::ALL {
             let error = call(
                 &access,
                 &catalog,
                 Caller::Model,
-                helper,
+                helper.name(),
                 r#"{"server":"demo","tool":"greet"}"#,
             )
             .await

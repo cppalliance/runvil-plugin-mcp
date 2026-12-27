@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::marker::PhantomData;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -62,6 +63,7 @@ impl Plugin for Mcp {
     fn load_with(credentials: &str) -> Result<Self, Refusal> {
         let Credentials {
             deferred,
+            receipt_dir,
             file_servers: entries,
             resolved_servers: resolved_entries,
         } = Credentials::parse(credentials)?;
@@ -120,11 +122,15 @@ impl Plugin for Mcp {
             })
             .map_err(|_| Refusal::new("cannot start MCP runtime thread"))?;
         let mut connections = BTreeMap::new();
+        let mut task_bindings = BTreeMap::new();
         for (name, result) in parsed {
             let (tx, state) = watch::channel(State::Starting);
             let start = Arc::new(Notify::new());
             let (identity, policy, connection) = match result {
                 Ok((identity, dest, policy)) => {
+                    if receipt_dir.is_some() {
+                        task_bindings.insert(name.clone(), dest.task_binding());
+                    }
                     let gate = Arc::clone(&start);
                     let namespace = name.clone();
                     let startup = policy.startup;
@@ -155,6 +161,8 @@ impl Plugin for Mcp {
                 connections,
                 runtime: Some(handle),
                 deferred,
+                receipt_dir,
+                task_bindings,
             }),
             thread: Some((stop, thread)),
         })
@@ -185,6 +193,16 @@ impl Plugin for Mcp {
         Ok(Some(Box::new(Access {
             servers: Arc::clone(&self.servers),
             allowed,
+            task_scope: settings
+                .get("taskScope")
+                .map(|value| {
+                    value
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .ok_or_else(|| Refusal::new("invalid MCP task scope"))
+                })
+                .transpose()?,
             inherit_offline: settings.get("servers").is_none()
                 && self.servers.connections.is_empty(),
         })))
@@ -193,6 +211,7 @@ impl Plugin for Mcp {
 
 struct Credentials {
     deferred: bool,
+    receipt_dir: Option<PathBuf>,
     file_servers: Map<String, Value>,
     resolved_servers: Map<String, Value>,
 }
@@ -268,10 +287,21 @@ impl<'de> Visitor<'de> for CredentialsVisitor<'_> {
 
     fn visit_map<M: MapAccess<'de>>(mut self, mut map: M) -> Result<Self::Value, M::Error> {
         let mut deferred = None;
+        let mut receipt_dir = None;
         let mut file_servers = None;
         let mut resolved_servers = None;
         while let Some(key) = map.next_key::<String>()? {
             match key.as_str() {
+                "mcpTaskDirectory" => {
+                    if receipt_dir.is_some() {
+                        return Err(self.fail("duplicate mcpTaskDirectory setting"));
+                    }
+                    let path = PathBuf::from(map.next_value::<String>()?);
+                    if !path.is_absolute() {
+                        return Err(self.fail("mcpTaskDirectory requires an absolute path"));
+                    }
+                    receipt_dir = Some(path);
+                }
                 "mcpDeferred" => {
                     if deferred.is_some() {
                         return Err(self.fail("duplicate mcpDeferred setting"));
@@ -306,6 +336,7 @@ impl<'de> Visitor<'de> for CredentialsVisitor<'_> {
         }
         Ok(Credentials {
             deferred: deferred.unwrap_or(false),
+            receipt_dir,
             file_servers: file_servers.unwrap_or_default(),
             resolved_servers: resolved_servers.unwrap_or_default(),
         })

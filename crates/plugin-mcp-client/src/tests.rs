@@ -248,6 +248,7 @@ fn namespace_boundaries_match_between_load_and_restore() {
     let access = Access {
         servers: plugin.servers.clone(),
         allowed: BTreeSet::new(),
+        task_scope: None,
         inherit_offline: true,
     };
     let identity = "a".repeat(64);
@@ -281,6 +282,7 @@ fn restoration_checks_server_identity_and_both_catalog_budgets() {
     let access = Access {
         servers: plugin.servers.clone(),
         allowed: BTreeSet::new(),
+        task_scope: None,
         inherit_offline: true,
     };
     let listing = |servers: usize, count: usize, text: usize| {
@@ -520,6 +522,7 @@ async fn queued_host_rechecks_the_tool_after_another_host_refreshes_it() {
     let host = || Access {
         servers: plugin.servers.clone(),
         allowed: BTreeSet::from(["demo".to_owned()]),
+        task_scope: None,
         inherit_offline: false,
     };
     let (a, b) = (host(), host());

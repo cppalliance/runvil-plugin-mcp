@@ -124,7 +124,12 @@ impl Access {
         tools: Vec<ToolInfo>,
         metadata: &Value,
     ) -> Result<RunCatalog, Refusal> {
-        let mut catalog = RunCatalog::default();
+        // Recognize only helpers actually recorded. Replaying their answers
+        // requires neither the private store nor the original credentials.
+        let mut catalog = RunCatalog {
+            task_recovery: true,
+            ..RunCatalog::default()
+        };
         let mut listings = BTreeMap::new();
         let profiles = metadata.get(PROFILES);
         if tools.len() > MAX_RUN_TOOLS {

@@ -104,6 +104,34 @@ impl Local {
 }
 
 impl Destination {
+    /// Private binding for receipts. The public catalog identity deliberately
+    /// excludes credentials, but a new account must not inherit a pending job.
+    pub(crate) fn task_binding(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut fields: Vec<(&str, &[u8])> = match self {
+            Self::Remote(e) => e
+                .headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_bytes()))
+                .collect(),
+            Self::Local(e) => e
+                .env
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_bytes()))
+                .collect(),
+        };
+        fields.sort_unstable_by_key(|(k, _)| *k);
+        let mut digest = Sha256::new();
+        digest.update(self.identity());
+        for (name, value) in fields {
+            for field in [name.as_bytes(), value] {
+                digest.update((field.len() as u64).to_be_bytes());
+                digest.update(field);
+            }
+        }
+        digest.finalize().into()
+    }
+
     pub(crate) fn identity(&self) -> String {
         use sha2::{Digest, Sha256};
         use std::fmt::Write as _;

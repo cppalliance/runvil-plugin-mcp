@@ -1,14 +1,17 @@
 """Run against local debug builds. No external service or model inference required."""
 
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 
 
@@ -32,16 +35,33 @@ class Tasks:
     def __init__(self):
         self.polls = 0
         self.mode = "complete"
+        self.created_at = datetime.now(timezone.utc)
+
+    @staticmethod
+    def answer(text, transport):
+        return {
+            "resultType": "complete", "content": [{"type": "text", "text": text}],
+            "structuredContent": {"transport": transport}, "_meta": {"private": PRIVATE_TASK},
+        }
 
     def respond(self, request, transport):
         method = request["method"]
-        state = {
-            "taskId": PRIVATE_TASK, "status": "working", "ttlMs": 60000, "pollIntervalMs": 100,
-            "createdAt": "2026-12-26T00:00:00Z", "lastUpdatedAt": "2026-12-26T00:00:01Z",
-        }
+        now = datetime.now(timezone.utc)
         if method == "tools/call":
             self.mode = request["params"]["arguments"].get("mode", "complete")
             self.polls = 0
+            self.created_at = now
+            if self.mode == "immediate":
+                return self.answer(f"hello from {transport}", transport)
+            if self.mode == "expiring":
+                # One second left at receipt. A fresh TTL from receipt would allow a poll.
+                self.created_at -= timedelta(seconds=59)
+        state = {
+            "taskId": PRIVATE_TASK, "status": "working", "ttlMs": 60000, "pollIntervalMs": 100,
+            "createdAt": self.created_at.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+            "lastUpdatedAt": now.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+        }
+        if method == "tools/call":
             if self.mode.startswith("seed_"):
                 state["status"] = self.mode.removeprefix("seed_")
             if self.mode == "timeout":
@@ -59,10 +79,7 @@ class Tasks:
         if self.polls == 1:
             return dict(state, pollIntervalMs=150)
         text = PRIVATE_TASK if self.mode == "echo" else f"task via {transport}"
-        return dict(state, status="completed", result={
-            "resultType": "complete", "content": [{"type": "text", "text": text}],
-            "structuredContent": {"transport": transport}, "_meta": {"private": PRIVATE_TASK},
-        })
+        return dict(state, status="completed", result=self.answer(text, transport))
 
 
 def reply(request, transport, lifecycle="modern", tasks=None):
@@ -277,6 +294,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.resubscribed.wait(timeout=5)
         if request["method"] == self.server.stall_once:
             self.server.stall_once = None
+            self.server.stalled.set()
             self.server.stop.wait(timeout=8)
             return
         if request["method"] == "tasks/cancel":
@@ -341,6 +359,7 @@ def http_server(lifecycle="modern", *, persistent=False):
         server.mcp_headers = []
         server.challenge_method = None
         server.stall_once = None
+        server.stalled = threading.Event()
         server.drop_subscription = False
         server.resubscribed = threading.Event()
         server.stop = threading.Event()
@@ -366,6 +385,8 @@ DEFAULT_AGENT = ROOT.parent / "runvil-agent/target/debug" / ("runvil.exe" if os.
 BASELINE_AGENT = Path(os.environ.get("RUNVIL_TEST_BASELINE_AGENT", DEFAULT_AGENT)).resolve()
 LINKED_CANDIDATE = (Path(os.environ["RUNVIL_TEST_LINKED_AGENT"]).resolve()
                     if os.environ.get("RUNVIL_TEST_LINKED_AGENT") else None)
+TASK_AGENT = (Path(os.environ["RUNVIL_TEST_TASK_AGENT"]).resolve()
+              if os.environ.get("RUNVIL_TEST_TASK_AGENT") else None)
 LIB = ROOT / "target/debug" / {
     "win32": "plugin_mcp_client.dll",
     "darwin": "libplugin_mcp_client.dylib",
@@ -389,7 +410,7 @@ return tools.call("mcp/demo__greet", {}) .. tools.call("mcp/remote__greet", {})
 """
 
 
-class Transports(unittest.TestCase):
+class AgentFixture(unittest.TestCase):
     def invoke(self, *args, success=True, agent=None):
         # The baseline loads the exported library. Linked calls use the candidate.
         if agent is None:
@@ -434,6 +455,12 @@ class Transports(unittest.TestCase):
             },
         }}), encoding="utf8")
 
+    def script(self, source):
+        prompt = PROMPT.split("tools.offer_dynamic")[0] + source + "\n```\n"
+        (self.workspace / "client.md").write_text(prompt, encoding="utf8")
+
+
+class Transports(AgentFixture):
     def check_protocol(self, requests, lifecycle):
         methods = [request["method"] for request in requests]
         if lifecycle == "legacy":
@@ -508,10 +535,6 @@ assert(tools.call("mcp/instructions", {{server="demo"}}) == "{'fixture-private-i
                    if contains in block.split("```")[0]]
         self.assertEqual(len(matches), 1, contains)
         return matches[0]
-
-    def script(self, source):
-        prompt = PROMPT.split("tools.offer_dynamic")[0] + source + "\n```\n"
-        (self.workspace / "client.md").write_text(prompt, encoding="utf8")
 
     def docs_only(self, server, capabilities, **policy):
         self.configure(server, remote="docs", **policy)
@@ -1073,6 +1096,221 @@ return tools.call("mcp/remote__other")
             output = self.invoke("--workspace", "prompts", "client.md", "--plugin", LIB)
             self.assertIn("hello from stdio", output)
             self.assertEqual(server.methods, [])
+
+
+@unittest.skipUnless(TASK_AGENT, "set RUNVIL_TEST_TASK_AGENT to the Agent with linked task storage")
+class TaskRecovery(AgentFixture):
+    def setUp(self):
+        super().setUp()
+        self.store = (self.root / "task-store").resolve()
+        self.store.mkdir(mode=0o700)
+        self.env["RUNVIL_MCP_TASK_DIR"] = str(self.store)
+        self.policy = self.workspace / "runvil.toml"
+        self.policy.write_text('[mcp]\nservers = ["remote"]\n', encoding="utf8")
+
+    def client(self, source, *flags):
+        self.script(source)
+        output = self.invoke("client.md", "--workspace", self.workspace.name, *flags, agent=TASK_AGENT)
+        self.assertNotIn("rotated-secret", output)
+        self.check_private_files()
+        return output
+
+    def check_private_files(self):
+        # Inspect journals, sidecars and the store while the task is still pending, too.
+        for path in self.root.rglob("*"):
+            self.assertNotIn(PRIVATE_TASK, path.name)
+            if path.is_file() and PRIVATE_TASK.encode() in path.read_bytes():
+                self.fail(f"private task identifier in {path.relative_to(self.root)}")
+
+    def start(self, server, mode="complete", **policy):
+        self.configure(server, **policy)
+        output = self.client(f"""\
+assert(tools.get("mcp/start_task") and tools.get("mcp/resume_task"))
+local job = tools.call("mcp/start_task", {{server="remote",tool="greet",arguments={{mode="{mode}"}}}})
+for key in pairs(job) do assert(key == "reference") end
+assert(#job.reference == 32 and job.reference:match("^[0-9a-f]+$"))
+return job.reference
+""", "--journal", "start.db")
+        self.assertEqual(server.methods, ["server/discover", "tools/list", "tools/call"])
+        self.assertTrue(allows_tasks(server.requests[-1]))
+        self.assertEqual(server.tasks.mode, mode)
+        match = re.search(r"^[0-9a-f]{32}$", output, re.MULTILINE)
+        self.assertIsNotNone(match, output)
+        return match.group()
+
+    def reject(self, reference, *flags):
+        return self.client(f"""\
+assert(tools.get("mcp/resume_task"))
+local ok, err = pcall(tools.call, "mcp/resume_task", {{reference="{reference}"}})
+assert(not ok)
+return err.message
+""", *flags)
+
+    def check_discovery_only(self, server, offset=0):
+        self.assertEqual(server.methods[offset:], ["server/discover", "tools/list"])
+        self.assertNotIn(PRIVATE_TASK, json.dumps(server.requests[offset:] + server.mcp_headers[offset:]))
+
+    def test_catalog_requires_opt_in_and_modern_tasks(self):
+        for lifecycle, store, capabilities in (
+            ("modern", False, None), ("modern", True, {"tools": {}}), ("legacy", True, None),
+        ):
+            with self.subTest(lifecycle=lifecycle, store=store), http_server(lifecycle) as server:
+                self.configure(server)
+                server.capabilities = capabilities
+                if store:
+                    self.env["RUNVIL_MCP_TASK_DIR"] = str(self.store)
+                else:
+                    self.env.pop("RUNVIL_MCP_TASK_DIR")
+                self.client("""\
+assert(tools.get("mcp/start_task") == nil and tools.get("mcp/resume_task") == nil)
+assert((tools.get("mcp/task") ~= nil) == mcp:server("remote").capabilities.tasks)
+return "checked"
+""")
+                self.assertNotIn("tools/call", server.methods)
+
+    def test_poll_timeout_then_resume_in_new_process_and_replay_offline(self):
+        with http_server() as server:
+            reference = self.start(server, callTimeout=1)
+            server.stall_once = "tasks/get"
+            self.assertIn("within 1 second", self.reject(reference, "--journal", "timeout.db"))
+            self.assertEqual(server.methods.count("tasks/get"), 1)
+            self.assertNotIn("tasks/cancel", server.methods)
+
+            resume = f"""\
+local answer = tools.call("mcp/resume_task", {{reference="{reference}"}})
+for key in pairs(answer) do assert(key == "text" or key == "structuredContent") end
+for key in pairs(answer.structuredContent) do assert(key == "transport") end
+assert(answer.structuredContent.transport == "http" and answer.text == "task via http")
+return answer.text
+"""
+            journal = ("--journal", "answer.db")
+            self.assertIn("task via http", self.client(resume, *journal).splitlines())
+            self.assertEqual(server.methods.count("tasks/get"), 3)
+            for request, headers in zip(server.requests, server.mcp_headers, strict=True):
+                if request["method"] == "tasks/get":
+                    self.assertTrue(allows_tasks(request))
+                    self.assertEqual(request["params"]["taskId"], PRIVATE_TASK)
+                    self.assertEqual(headers["mcp-name"], PRIVATE_TASK)
+
+            count = len(server.methods)
+            self.reject(reference)
+            self.check_discovery_only(server, count)
+            self.assertEqual(server.methods.count("tools/call"), 1)
+            self.assertNotIn("tasks/cancel", server.methods)
+
+            self.script(resume)
+            self.store.rename(self.root / "retired-store")
+            self.config.rename(self.root / "retired.json")
+            del self.env["RUNVIL_MCP_TASK_DIR"], self.env["RUNVIL_MCP_CONFIG"]
+            count = len(server.methods)
+            replay = self.invoke("replay", "1", "--offline", "--workspace", "prompts", *journal,
+                                 agent=TASK_AGENT)
+            self.assertIn("task via http", replay.splitlines())
+            self.assertEqual(len(server.methods), count)
+            self.assertEqual(server.rounds, [])
+
+    def test_expiry_counts_from_creation(self):
+        with http_server() as server:
+            reference = self.start(server, "expiring")
+            time.sleep(1.1)
+            self.reject(reference)
+            self.check_discovery_only(server, 3)
+
+    def test_process_death_releases_lease_without_resubmission(self):
+        with http_server() as server:
+            reference = self.start(server)
+            source = 'return tools.call("mcp/resume_task", {reference=args.text}).text'
+            self.script(source)
+            server.stall_once = "tasks/get"
+            cmd = [TASK_AGENT, "client.md", "--workspace", "prompts", "--input", reference,
+                   "--no-keyring", "--no-user-plugins", "--no-system-plugins"]
+            with subprocess.Popen(cmd, cwd=self.root, env=self.env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as waiting:
+                try:
+                    self.assertTrue(server.stalled.wait(timeout=6))
+                    # Windows denies even read access to the locked file until exit.
+                    busy = self.invoke("client.md", "--workspace", "prompts", "--input", reference,
+                                       agent=TASK_AGENT, success=False)
+                    self.assertIn("already in use", busy)
+                    self.assertEqual(server.methods.count("tasks/get"), 1)
+                finally:
+                    waiting.kill()
+                    output, errors = waiting.communicate(timeout=5)
+            self.assertNotIn(PRIVATE_TASK.encode(), output + errors)
+            self.check_private_files()
+            self.assertIn("task via http", self.client(source, "--input", reference).splitlines())
+            self.assertEqual(server.methods.count("tools/call"), 1)
+            self.assertEqual(server.methods.count("tasks/get"), 3)
+            self.assertNotIn("tasks/cancel", server.methods)
+
+    def test_other_workspace_with_same_server_cannot_resume(self):
+        with http_server() as server:
+            reference = self.start(server)
+            self.workspace = self.root / "other"
+            self.workspace.mkdir()
+            (self.workspace / "runvil.toml").write_bytes(self.policy.read_bytes())
+            self.reject(reference)
+            self.check_discovery_only(server, 3)
+
+    def test_workdir_cannot_mount_task_storage(self):
+        with http_server() as server:
+            self.configure(server)
+            self.script('return "unused"')
+            output = self.invoke("client.md", "--workspace", "prompts", "--workdir", str(self.root),
+                                 success=False, agent=TASK_AGENT)
+            self.assertIn("RUNVIL_MCP_TASK_DIR", output)
+            self.assertNotIn("tools/call", server.methods)
+
+    def test_changed_credentials_reject_before_polling(self):
+        with http_server() as server:
+            reference = self.start(server)
+            self.configure(server, headers={"Authorization": "Bearer server-secret", "X-Account": "rotated-secret"})
+            self.reject(reference)
+            self.check_discovery_only(server, 3)
+
+    def test_replacement_endpoint_never_receives_original_id(self):
+        with http_server() as server, http_server() as replacement:
+            reference = self.start(server)
+            self.configure(replacement)
+            self.reject(reference)
+            self.assertEqual(len(server.methods), 3)
+            self.check_discovery_only(replacement)
+
+    def test_workspace_cannot_resume_an_unselected_server(self):
+        with http_server() as server:
+            reference = self.start(server)
+            self.policy.write_text('[mcp]\nservers = ["demo"]\n', encoding="utf8")
+            self.reject(reference)
+            self.assertEqual(len(server.methods), 3)
+            lines = (self.root / "stdio-requests.jsonl").read_text(encoding="ascii").splitlines()
+            self.assertEqual([json.loads(line)["method"] for line in lines], ["server/discover", "tools/list"])
+
+    def test_immediate_answer_needs_no_reference(self):
+        with http_server() as server:
+            self.configure(server)
+            output = self.client("""\
+local answer = tools.call("mcp/start_task", {server="remote",tool="greet",arguments={mode="immediate"}})
+assert(answer.reference == nil and answer.taskId == nil and answer._meta == nil)
+assert(answer.structuredContent.transport == "http")
+return answer.text
+""", "--journal", "immediate.db")
+            self.assertIn("hello from http", output.splitlines())
+            self.assertEqual(server.methods, ["server/discover", "tools/list", "tools/call"])
+            self.assertTrue(allows_tasks(server.requests[-1]))
+
+    def test_invalid_or_unknown_reference_never_reaches_server(self):
+        for reference in ("not-a-reference", "0" * 32):
+            with self.subTest(reference=reference), http_server() as server:
+                self.configure(server)
+                self.reject(reference)
+                self.check_discovery_only(server)
+
+    def test_resume_rejects_an_answer_echoing_the_private_id(self):
+        with http_server() as server:
+            reference = self.start(server, "echo")
+            self.assertIn("private task identifier", self.reject(reference, "--journal", "echo.db"))
+            self.assertEqual(server.methods.count("tasks/get"), 2)
+            self.assertEqual(server.methods.count("tools/call"), 1)
 
 
 if __name__ == "__main__":

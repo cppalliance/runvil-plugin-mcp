@@ -15,7 +15,7 @@ use serde_json::Value;
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
-use super::{seconds, task};
+use super::seconds;
 use crate::policy::Permit;
 
 /// What a content block this change does not know becomes. rmcp's content
@@ -107,7 +107,6 @@ pub(crate) fn make_service_error(error: &ServiceError) -> Error {
 pub(crate) enum Format {
     Text,
     Structured,
-    Task,
 }
 
 fn output(
@@ -199,7 +198,7 @@ pub(super) fn render_answer(
     }
     match format {
         Format::Text => Ok(text),
-        Format::Structured | Format::Task => {
+        Format::Structured => {
             let mut fields = JsonObject::new();
             fields.insert("text".into(), Value::String(text));
             if let Some(data) = result.structured_content {
@@ -266,6 +265,12 @@ pub(crate) struct Dispatch {
     pub(crate) permit: Permit,
 }
 
+pub(super) fn tool_request(name: String, arguments: JsonObject) -> ClientRequest {
+    ClientRequest::CallToolRequest(CallToolRequest::new(
+        CallToolRequestParams::new(name).with_arguments(arguments),
+    ))
+}
+
 impl Dispatch {
     /// A dropped or timed-out call requests cancellation without blocking on
     /// the control queue. The typed RMCP read methods cancel on drop themselves.
@@ -275,13 +280,8 @@ impl Dispatch {
         arguments: JsonObject,
         format: Format,
     ) -> Result<String, Error> {
-        let message = ClientRequest::CallToolRequest(CallToolRequest::new(
-            CallToolRequestParams::new(name).with_arguments(arguments),
-        ));
+        let message = tool_request(name, arguments);
         self.execute(|peer, limit| async move {
-            if matches!(format, Format::Task) {
-                return task::call(peer, message, limit).await;
-            }
             output(
                 request(&peer, message, PeerRequestOptions::no_options()).await,
                 format,
