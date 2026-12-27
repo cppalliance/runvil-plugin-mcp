@@ -7,8 +7,8 @@ use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
 
 use runvil_plugin_sdk::{
-    BoxFuture, Caller, LuaError, LuaPrelude, LuaValue, Pack, PluginHost, PluginRun, Preparation,
-    Refusal, RenderContext, ToolCall, ToolError, ToolErrorKind, ToolInfo, ToolOutput, sys,
+    BoxFuture, LuaError, LuaPrelude, LuaValue, Pack, PluginHost, PluginRun, Preparation, Refusal,
+    RenderContext, ToolCall, ToolError, ToolErrorKind, ToolInfo, ToolOutput, sys,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -17,10 +17,9 @@ use sha2::{Digest, Sha256};
 pub(crate) use restore::{PROFILES, TARGETS};
 
 use crate::prelude;
-use crate::profile::{self, Profile};
+use crate::profile::Profile;
 use crate::script;
 use crate::server::{Dispatch, Format, Ready, Servers, State};
-use crate::structured;
 
 pub(crate) const MAX_SERVERS: usize = 128;
 pub(crate) const MAX_TOOLS: usize = 1_000;
@@ -338,47 +337,26 @@ impl Pack for Catalog {
         Box::pin(async move {
             let snapshot = self.snapshot.get().ok_or_else(unavailable)?;
             if script::is_helper(call.tool()) {
-                if !matches!(call.caller(), Caller::Script) || !snapshot.has_helper(call.tool()) {
-                    return Err(ToolError::new(
-                        ToolErrorKind::Backend,
-                        "this MCP operation requires Lua",
-                    ));
-                }
-                return script::call(&self.access, snapshot, call.tool(), call.arguments())
-                    .await
-                    .map(ToolOutput::untrusted);
+                return script::call(
+                    &self.access,
+                    snapshot,
+                    call.caller(),
+                    call.tool(),
+                    call.arguments(),
+                )
+                .await
+                .map(ToolOutput::untrusted);
             }
-            let task = call.tool() == structured::TASK;
-            let (route, args, format) = if structured::is_helper(call.tool()) {
-                let (route, args) =
-                    structured::resolve(snapshot, call.caller(), call.tool(), call.arguments())?;
-                let format = if task {
-                    Format::Task
-                } else {
-                    Format::Structured
-                };
-                (route, args, format)
-            } else {
-                let route = snapshot.routes.get(call.tool()).ok_or_else(unavailable)?;
-                let args = serde_json::from_str(call.arguments()).map_err(|_| {
-                    ToolError::new(
-                        ToolErrorKind::InvalidArguments,
-                        "expected a JSON argument object",
-                    )
-                })?;
-                (route, args, Format::Text)
-            };
+            let route = snapshot.routes.get(call.tool()).ok_or_else(unavailable)?;
+            let args = serde_json::from_str(call.arguments()).map_err(|_| {
+                ToolError::new(
+                    ToolErrorKind::InvalidArguments,
+                    "expected a JSON argument object",
+                )
+            })?;
             let dispatch = self
                 .access
                 .dispatch(&route.namespace, &route.identity, |ready| {
-                    if task
-                        && !ready
-                            .peer
-                            .peer_info()
-                            .is_some_and(|info| profile::supports_tasks(&info))
-                    {
-                        return false;
-                    }
                     ready
                         .catalog
                         .get(&route.name)
@@ -386,7 +364,7 @@ impl Pack for Catalog {
                 })
                 .await?;
             dispatch
-                .call(route.name.clone(), args, format)
+                .call(route.name.clone(), args, Format::Text)
                 .await
                 .map(ToolOutput::untrusted)
         })

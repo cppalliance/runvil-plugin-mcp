@@ -8,7 +8,6 @@ mod prelude;
 mod profile;
 mod script;
 mod server;
-mod structured;
 
 pub use crate::plugin::Mcp;
 

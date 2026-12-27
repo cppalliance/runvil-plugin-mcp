@@ -3,7 +3,9 @@ use std::collections::BTreeSet;
 use runvil_plugin_sdk::{Pack, Plugin, Preparation, ToolInfo};
 use serde_json::{Value, json};
 
-use crate::catalog::{Access, PROFILES, TARGETS, local_name, unavailable, valid_namespace};
+use crate::catalog::{
+    Access, PROFILES, RunCatalog, TARGETS, local_name, unavailable, valid_namespace,
+};
 use crate::entry;
 use crate::plugin::Mcp;
 use crate::script;
@@ -155,7 +157,9 @@ fn zero_tool_targets_are_bound_to_permissions_and_exact_script_helpers() {
                             "prompts":false,"completions":false}
         }}
     });
-    let helpers = script::definitions();
+    let mut sample = RunCatalog::default();
+    sample.targets.insert("docs".into(), "b".repeat(64));
+    let helpers = script::definitions(&sample);
     assert_eq!(restore("{}", rows.clone(), helpers.clone()).unwrap(), rows);
     assert!(restore(r#"{"servers":[]}"#, rows.clone(), helpers.clone()).is_err());
     let mut bad = rows.clone();

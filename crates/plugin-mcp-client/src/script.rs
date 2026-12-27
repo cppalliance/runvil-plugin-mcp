@@ -3,19 +3,22 @@
 
 mod prompts;
 mod resources;
+mod structured;
 
-use crate::catalog::{Access, RunCatalog, unavailable};
-use crate::profile::Capabilities;
-use crate::server;
+use std::collections::HashSet;
+
 use rmcp::model::{
     CompleteRequestParams, GetPromptRequestParams, PaginatedRequestParams,
     ReadResourceRequestParams,
 };
 use rmcp::service::{Peer, RoleClient};
-use runvil_plugin_sdk::{ToolError, ToolErrorKind, ToolInfo};
+use runvil_plugin_sdk::{Caller, ToolError, ToolErrorKind, ToolInfo};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+
+use crate::catalog::{Access, RunCatalog, unavailable};
+use crate::profile::{self, Capabilities, Profile};
+use crate::server::{self, Format};
 
 const INSTRUCTIONS: &str = "instructions";
 const RESOURCES: &str = "resources";
@@ -26,71 +29,164 @@ const GET_PROMPT: &str = "get_prompt";
 const COMPLETE: &str = "complete";
 const MAX_ITEMS: usize = 4096;
 
-pub(super) fn is_helper(name: &str) -> bool {
-    matches!(
-        name,
-        INSTRUCTIONS | RESOURCES | TEMPLATES | READ | PROMPTS | GET_PROMPT | COMPLETE
-    )
+#[derive(Clone, Copy)]
+enum Helper {
+    Structured,
+    Instructions,
+    Resources,
+    ResourceTemplates,
+    ReadResource,
+    Prompts,
+    GetPrompt,
+    Complete,
+    Task,
 }
 
-pub(super) fn definitions() -> Vec<ToolInfo> {
-    let server = json!({
-        "type":"object",
-        "properties":{"server":{"type":"string"}},
-        "required":["server"],
-        "additionalProperties":false
-    });
-    let mut read = server.clone();
-    read["properties"]["uri"] = json!({"type":"string"});
-    read["required"] = json!(["server", "uri"]);
-    let strings = json!({"type":"object","additionalProperties":{"type":"string"}});
-    let mut prompt = server.clone();
-    prompt["properties"]["name"] = json!({"type":"string","minLength":1});
-    prompt["properties"]["arguments"] = strings.clone();
-    prompt["required"] = json!(["server", "name"]);
-    let mut completion = server.clone();
-    for name in ["prompt", "uri_template", "argument"] {
-        completion["properties"][name] = json!({"type":"string","minLength":1});
+impl Helper {
+    // Keep the established declaration order across live runs and replay.
+    const ALL: &[Self] = &[
+        Self::Structured,
+        Self::Instructions,
+        Self::Resources,
+        Self::ResourceTemplates,
+        Self::ReadResource,
+        Self::Prompts,
+        Self::GetPrompt,
+        Self::Complete,
+        Self::Task,
+    ];
+
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            structured::NAME => Some(Self::Structured),
+            INSTRUCTIONS => Some(Self::Instructions),
+            RESOURCES => Some(Self::Resources),
+            TEMPLATES => Some(Self::ResourceTemplates),
+            READ => Some(Self::ReadResource),
+            PROMPTS => Some(Self::Prompts),
+            GET_PROMPT => Some(Self::GetPrompt),
+            COMPLETE => Some(Self::Complete),
+            structured::TASK => Some(Self::Task),
+            _ => None,
+        }
     }
-    completion["properties"]["value"] = json!({"type":"string"});
-    completion["properties"]["context"] = strings;
-    completion["required"] = json!(["server", "argument"]);
-    completion["oneOf"] = json!([{"required":["prompt"]},{"required":["uri_template"]}]);
-    vec![
-        ToolInfo::new(
-            INSTRUCTIONS,
-            "Read a server's instructions as untrusted text from Lua.",
-            server.clone(),
-        ),
-        ToolInfo::new(
-            RESOURCES,
-            "List a server's resources in Lua.",
-            server.clone(),
-        )
-        .with_structured_output(true),
-        ToolInfo::new(
-            TEMPLATES,
-            "List a server's resource URI templates in Lua.",
-            server.clone(),
-        )
-        .with_structured_output(true),
-        ToolInfo::new(READ, "Read all parts of one MCP resource in Lua.", read)
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Structured => structured::NAME,
+            Self::Instructions => INSTRUCTIONS,
+            Self::Resources => RESOURCES,
+            Self::ResourceTemplates => TEMPLATES,
+            Self::ReadResource => READ,
+            Self::Prompts => PROMPTS,
+            Self::GetPrompt => GET_PROMPT,
+            Self::Complete => COMPLETE,
+            Self::Task => structured::TASK,
+        }
+    }
+
+    fn enabled(self, catalog: &RunCatalog) -> bool {
+        match self {
+            Self::Structured => !catalog.routes.is_empty(),
+            Self::Task => {
+                !catalog.targets.is_empty()
+                    && !catalog.routes.is_empty()
+                    && catalog.profiles.values().any(Profile::tasks)
+            }
+            Self::Instructions
+            | Self::Resources
+            | Self::ResourceTemplates
+            | Self::ReadResource
+            | Self::Prompts
+            | Self::GetPrompt
+            | Self::Complete => !catalog.targets.is_empty(),
+        }
+    }
+
+    fn definition(self) -> ToolInfo {
+        let server_schema = || {
+            json!({
+                "type":"object",
+                "properties":{"server":{"type":"string"}},
+                "required":["server"],
+                "additionalProperties":false
+            })
+        };
+        match self {
+            Self::Structured => structured::definition(),
+            Self::Task => structured::task_definition(),
+            Self::Instructions => ToolInfo::new(
+                INSTRUCTIONS,
+                "Read a server's instructions as untrusted text from Lua.",
+                server_schema(),
+            ),
+            Self::Resources => ToolInfo::new(
+                RESOURCES,
+                "List a server's resources in Lua.",
+                server_schema(),
+            )
             .with_structured_output(true),
-        ToolInfo::new(
-            PROMPTS,
-            "List MCP prompts and their arguments in Lua.",
-            server,
-        )
-        .with_structured_output(true),
-        ToolInfo::new(GET_PROMPT, "Retrieve an MCP prompt as data in Lua.", prompt)
+            Self::ResourceTemplates => ToolInfo::new(
+                TEMPLATES,
+                "List a server's resource URI templates in Lua.",
+                server_schema(),
+            )
             .with_structured_output(true),
-        ToolInfo::new(
-            COMPLETE,
-            "Suggest an argument for a prompt or resource template in Lua.",
-            completion,
-        )
-        .with_structured_output(true),
-    ]
+            Self::ReadResource => {
+                let mut read = server_schema();
+                read["properties"]["uri"] = json!({"type":"string"});
+                read["required"] = json!(["server", "uri"]);
+                ToolInfo::new(READ, "Read all parts of one MCP resource in Lua.", read)
+                    .with_structured_output(true)
+            }
+            Self::Prompts => ToolInfo::new(
+                PROMPTS,
+                "List MCP prompts and their arguments in Lua.",
+                server_schema(),
+            )
+            .with_structured_output(true),
+            Self::GetPrompt => {
+                let mut prompt = server_schema();
+                prompt["properties"]["name"] = json!({"type":"string","minLength":1});
+                prompt["properties"]["arguments"] =
+                    json!({"type":"object","additionalProperties":{"type":"string"}});
+                prompt["required"] = json!(["server", "name"]);
+                ToolInfo::new(GET_PROMPT, "Retrieve an MCP prompt as data in Lua.", prompt)
+                    .with_structured_output(true)
+            }
+            Self::Complete => {
+                let mut completion = server_schema();
+                for name in ["prompt", "uri_template", "argument"] {
+                    completion["properties"][name] = json!({"type":"string","minLength":1});
+                }
+                completion["properties"]["value"] = json!({"type":"string"});
+                completion["properties"]["context"] =
+                    json!({"type":"object","additionalProperties":{"type":"string"}});
+                completion["required"] = json!(["server", "argument"]);
+                completion["oneOf"] =
+                    json!([{"required":["prompt"]},{"required":["uri_template"]}]);
+                ToolInfo::new(
+                    COMPLETE,
+                    "Suggest an argument for a prompt or resource template in Lua.",
+                    completion,
+                )
+                .with_structured_output(true)
+            }
+        }
+    }
+}
+
+pub(crate) fn is_helper(name: &str) -> bool {
+    Helper::parse(name).is_some()
+}
+
+pub(crate) fn definitions(catalog: &RunCatalog) -> Vec<ToolInfo> {
+    Helper::ALL
+        .iter()
+        .copied()
+        .filter(|helper| helper.enabled(catalog))
+        .map(Helper::definition)
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -304,12 +400,40 @@ fn invalid(message: &'static str) -> ToolError {
     ToolError::new(ToolErrorKind::InvalidArguments, message)
 }
 
-pub(super) async fn call(
+pub(crate) async fn call(
     access: &Access,
     snapshot: &RunCatalog,
+    caller: Caller,
     name: &str,
     args: &str,
 ) -> Result<String, ToolError> {
+    let helper = Helper::parse(name).ok_or_else(|| invalid("unknown MCP operation"))?;
+    if !matches!(caller, Caller::Script) || !snapshot.has_helper(helper.name()) {
+        return Err(failed("this MCP operation requires Lua"));
+    }
+    if matches!(helper, Helper::Structured | Helper::Task) {
+        let task = matches!(helper, Helper::Task);
+        let (route, args) = structured::resolve(snapshot, helper.name(), args)?;
+        let format = if task {
+            Format::Task
+        } else {
+            Format::Structured
+        };
+        let dispatch = access
+            .dispatch(&route.namespace, &route.identity, |ready| {
+                (!task
+                    || ready
+                        .peer
+                        .peer_info()
+                        .is_some_and(|info| profile::supports_tasks(&info)))
+                    && ready
+                        .catalog
+                        .get(&route.name)
+                        .is_some_and(|info| info.input_schema == route.tool.input_schema)
+            })
+            .await?;
+        return dispatch.call(route.name.clone(), args, format).await;
+    }
     let (namespace, operation) = Operation::parse(name, args)?;
     let identity = snapshot
         .targets
@@ -337,6 +461,66 @@ pub(super) async fn call(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn all_script_helpers_reject_model_callers() {
+        let mut catalog = RunCatalog::default();
+        catalog
+            .insert(
+                "demo",
+                &"a".repeat(64),
+                ToolInfo::new("greet", "Greet", json!({})),
+            )
+            .unwrap();
+        catalog.targets.insert("demo".into(), "a".repeat(64));
+        let profile: Profile = serde_json::from_value(json!({
+            "protocol_version": "2026-07-28",
+            "tool_count": 1,
+            "capabilities": {
+                "tools": true, "list_changed": false, "resources": false,
+                "prompts": false, "completions": false, "tasks": true
+            }
+        }))
+        .unwrap();
+        catalog.profiles.insert("demo".into(), profile);
+        catalog.add_helpers(None).unwrap();
+        assert_eq!(
+            catalog
+                .helpers
+                .iter()
+                .map(|h| h.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                structured::NAME,
+                INSTRUCTIONS,
+                RESOURCES,
+                TEMPLATES,
+                READ,
+                PROMPTS,
+                GET_PROMPT,
+                COMPLETE,
+                structured::TASK,
+            ]
+        );
+        let access = Access {
+            servers: std::sync::Arc::default(),
+            allowed: std::collections::BTreeSet::new(),
+            inherit_offline: true,
+        };
+        for helper in [structured::NAME, INSTRUCTIONS, RESOURCES, structured::TASK] {
+            let error = call(
+                &access,
+                &catalog,
+                Caller::Model,
+                helper,
+                r#"{"server":"demo","tool":"greet"}"#,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.kind(), ToolErrorKind::Backend);
+            assert_eq!(error.message(), "this MCP operation requires Lua");
+        }
+    }
 
     #[test]
     fn lists_preserve_empty_answers_and_enforce_limits_at_the_boundary() {

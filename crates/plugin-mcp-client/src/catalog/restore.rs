@@ -11,7 +11,6 @@ use super::{
 };
 use crate::profile::Profile;
 use crate::script;
-use crate::structured;
 
 // Local tool IDs never contain '$'. Older journals hold only route rows.
 #[cfg(test)]
@@ -54,16 +53,7 @@ impl RunCatalog {
     // Remote tools take priority at the catalog limits. On restore, match
     // helpers by contract (ignoring prose changes) and keep the recorded info.
     pub(crate) fn add_helpers(&mut self, recorded: Option<Vec<ToolInfo>>) -> Result<(), Refusal> {
-        let mut definitions = Vec::new();
-        if !self.routes.is_empty() {
-            definitions.push(structured::definition());
-        }
-        if !self.targets.is_empty() {
-            definitions.extend(script::definitions());
-            if !self.routes.is_empty() && self.profiles.values().any(Profile::tasks) {
-                definitions.push(structured::task_definition());
-            }
-        }
+        let definitions = script::definitions(self);
         let mut remaining = match recorded {
             Some(tools) => {
                 let mut map = BTreeMap::new();
@@ -158,9 +148,8 @@ impl Access {
                 listings.insert(namespace, (identity, ListingBudget::default()));
             }
         }
-        let (helpers, tools): (Vec<_>, Vec<_>) = tools
-            .into_iter()
-            .partition(|t| structured::is_helper(&t.name) || script::is_helper(&t.name));
+        let (helpers, tools): (Vec<_>, Vec<_>) =
+            tools.into_iter().partition(|t| script::is_helper(&t.name));
         if metadata.as_object().ok_or_else(invalid)?.len()
             != tools.len()
                 + usize::from(profiles.is_some())
