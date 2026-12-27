@@ -23,7 +23,7 @@ use rmcp::service::{
     PeerRequestOptions, RoleClient, SubscriptionEnd,
 };
 use rmcp::transport::StreamableHttpClientTransport;
-use rmcp::transport::common::client_side_sse::BoxedSseResponse;
+use rmcp::transport::common::client_side_sse::{BoxedSseResponse, SseRetryPolicy};
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClient, StreamableHttpClientTransportConfig, StreamableHttpError,
     StreamableHttpPostResponse, StreamableHttpResponseLimits,
@@ -74,8 +74,29 @@ impl State {
 #[derive(Debug, Default)]
 struct Session {
     expired: AtomicBool,
+    legacy_http: AtomicBool,
     reconnect: Notify,
     changes: AtomicUsize,
+}
+
+// Only the initialization-based protocol can resume SSE via Last-Event-ID.
+// On modern HTTP the listen loop must see EOF and issue a fresh POST.
+impl SseRetryPolicy for Session {
+    fn retry(&self, attempts: usize) -> Option<Duration> {
+        self.legacy_http
+            .load(Ordering::Acquire)
+            .then(|| retry_delay(attempts.try_into().unwrap_or(u32::MAX)))
+    }
+}
+
+fn subscription_refused(error: &ServiceError) -> bool {
+    error.auth_challenge().is_some()
+        || matches!(
+            error,
+            ServiceError::McpError(_)
+                | ServiceError::Cancelled { .. }
+                | ServiceError::UnexpectedResponse
+        )
 }
 
 impl ClientHandler for Session {
@@ -127,16 +148,20 @@ impl Session {
                     // those missed while the previous subscription was down.
                     self.invalidate_listing(peer).await;
                     let opened = Instant::now();
-                    while let Ok(Some(notification)) = stream.next().await {
-                        if matches!(
-                            notification,
-                            ServerNotification::ToolListChangedNotification(_)
-                        ) {
-                            self.changes.fetch_add(1, Ordering::Release);
+                    let retry = loop {
+                        match stream.next().await {
+                            Ok(Some(ServerNotification::ToolListChangedNotification(_))) => {
+                                self.changes.fetch_add(1, Ordering::Release);
+                            }
+                            Ok(Some(_)) => {}
+                            Ok(None) => {
+                                break !matches!(stream.end(), Some(SubscriptionEnd::Cancelled));
+                            }
+                            Err(e) => break !subscription_refused(&e),
                         }
-                    }
+                    };
                     self.invalidate_listing(peer).await;
-                    if matches!(stream.end(), Some(SubscriptionEnd::Cancelled)) {
+                    if !retry {
                         return;
                     }
                     // Repeated short-lived streams back off even when the
@@ -145,17 +170,7 @@ impl Session {
                         failures = 0;
                     }
                 }
-                Ok(Err(e))
-                    if e.auth_challenge().is_some()
-                        || matches!(
-                            e,
-                            ServiceError::McpError(_)
-                                | ServiceError::Cancelled { .. }
-                                | ServiceError::UnexpectedResponse
-                        ) =>
-                {
-                    return;
-                }
+                Ok(Err(e)) if subscription_refused(&e) => return,
                 _ => {}
             }
             tokio::time::sleep(retry_delay(failures)).await;
@@ -414,6 +429,11 @@ impl StreamableHttpClient for HttpClient {
         mut custom_headers: HashMap<HeaderName, HeaderValue>,
         limits: StreamableHttpResponseLimits,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        if matches!(&message, ClientJsonRpcMessage::Request(r)
+            if matches!(r.request, ClientRequest::InitializeRequest(_)))
+        {
+            self.session.legacy_http.store(true, Ordering::Release);
+        }
         // RMCP routes task polls and cancellation with the private ID in Mcp-Name.
         if let Some(name) = custom_headers.get_mut(&HeaderName::from_static("mcp-name")) {
             name.set_sensitive(true);
@@ -749,6 +769,12 @@ pub(crate) async fn run(
                             http.insert(client)
                         }
                     };
+                    let mut transport =
+                        StreamableHttpClientTransportConfig::with_uri(remote.url.clone())
+                            // Session recovery would repeat the original tools/call.
+                            .reinit_on_expired_session(false)
+                            .custom_headers(remote.headers.clone());
+                    transport.retry_config = session.clone();
                     config
                         .serve_with_lifecycle(
                             StreamableHttpClientTransport::with_client(
@@ -757,10 +783,7 @@ pub(crate) async fn run(
                                     startup: gate_rx,
                                     session: session.clone(),
                                 },
-                                StreamableHttpClientTransportConfig::with_uri(remote.url.clone())
-                                    // Session recovery would repeat the original tools/call.
-                                    .reinit_on_expired_session(false)
-                                    .custom_headers(remote.headers.clone()),
+                                transport,
                             ),
                             lifecycle,
                         )
@@ -1169,6 +1192,34 @@ mod tests {
             handshake
         );
         (session, service.unwrap(), io)
+    }
+
+    #[tokio::test]
+    async fn refusal_after_subscription_acknowledgment_stops_the_listener() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (session, service, mut io) = connection(true).await;
+            let server = async {
+                let req = request(&mut io, "subscriptions/listen").await;
+                write(
+                    &mut io,
+                    json!({"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged",
+                    "params":{"_meta":{"io.modelcontextprotocol/subscriptionId":req["id"]},
+                              "notifications":{"toolsListChanged":true}}}),
+                )
+                .await;
+                write(
+                    &mut io,
+                    json!({"jsonrpc":"2.0","id":req["id"],
+                    "error":{"code":-32601,"message":"subscription withdrawn"}}),
+                )
+                .await;
+            };
+            tokio::join!(session.listen(service.peer(), STARTUP_DEADLINE), server);
+            assert_eq!(session.changes.load(Ordering::Acquire), 2);
+            assert!(!service.is_closed());
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

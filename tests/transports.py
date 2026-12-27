@@ -197,7 +197,28 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.server.drop_subscription:
+            self.server.methods.append("unexpected GET")
+            self.send_error(503)
+            return
         self.send_error(405)
+
+    def respond_to_subscription(self, request):
+        ack = {"jsonrpc": "2.0", "method": "notifications/subscriptions/acknowledged", "params": {
+            "_meta": {"io.modelcontextprotocol/subscriptionId": request["id"]},
+            "notifications": {"toolsListChanged": True},
+        }}
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        # Even an event ID and a legacy resume hint must not convert a
+        # modern listen stream into a GET loop when the first stream ends.
+        self.wfile.write(f"id: obsolete\nretry: 60000\ndata: {json.dumps(ack)}\n\n".encode())
+        self.wfile.flush()
+        if self.server.methods.count("subscriptions/listen") > 1:
+            self.server.resubscribed.set()
+            self.server.stop.wait(timeout=8)
 
     def model_reply(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -249,6 +270,11 @@ class Handler(BaseHTTPRequestHandler):
         self.server.mcp_headers.append({
             k.lower(): v for k, v in self.headers.items() if k.lower().startswith("mcp-")
         })
+        if self.server.drop_subscription:
+            if request["method"] == "subscriptions/listen":
+                return self.respond_to_subscription(request)
+            if request["method"] == "tools/call":
+                self.server.resubscribed.wait(timeout=5)
         if request["method"] == self.server.stall_once:
             self.server.stall_once = None
             self.server.stop.wait(timeout=8)
@@ -315,6 +341,8 @@ def http_server(lifecycle="modern", *, persistent=False):
         server.mcp_headers = []
         server.challenge_method = None
         server.stall_once = None
+        server.drop_subscription = False
+        server.resubscribed = threading.Event()
         server.stop = threading.Event()
         server.rounds = []
         server.list_all = False
@@ -672,6 +700,18 @@ return "done"
             self.assertIn("done", self.invoke("--workspace", "prompts", "client.md", "--plugin", LIB))
             self.assertEqual(server.methods, ["server/discover", "tools/list"] + ["tools/call"] * 12)
             self.assertEqual(len(server.connections), 1)
+
+    def test_dropped_modern_stream_resubscribes_without_http_resume(self):
+        self.script('return tools.call("mcp/docs__greet")')
+        with http_server() as server:
+            self.docs_only(server, {"tools": {"listChanged": True}})
+            server.drop_subscription = True
+            result = self.invoke("client.md", "--workspace", "prompts", "--plugin", LIB)
+            self.assertIn("hello from http", result)
+            self.assertTrue(server.resubscribed.is_set(), server.methods)
+            self.assertNotIn("unexpected GET", server.methods)
+            self.assertEqual(server.methods.count("server/discover"), 1)
+            self.assertEqual(server.methods.count("tools/call"), 1)
 
     def test_call_timeout_releases_server_capacity_for_the_next_operation(self):
         self.script("""\

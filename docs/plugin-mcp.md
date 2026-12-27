@@ -244,7 +244,7 @@ Each run freezes its tool names, schemas and routes. When a listing page's `ttlM
 
 A `notifications/tools/list_changed` message also marks a listing stale. The client accepts direct notifications from older servers. It requests `subscriptions/listen` from modern servers advertising tool list changes. If the stream ends, the client reopens it on the same connection with delays starting at 1 second and doubling up to 1 minute. Acknowledgment and stream loss both invalidate the cached listing so the next run can pick up missed changes.
 
-The client honors explicit cancellation, rejected subscriptions and authorization challenges. Cache expiration still applies when notifications are unavailable. Older servers without cache hints or change notifications keep their listing until reconnection.
+Modern HTTP opens a fresh subscription when a stream drops. Only older initialization-based HTTP connections use event IDs to resume a stream. An explicit cancellation, rejection or authorization challenge stops subscription retries, including after acknowledgment. Cache expiration still applies when notifications are unavailable. Older servers without cache hints or change notifications keep their listing until reconnection.
 
 If a list changes during pagination, the client discards the partial list and starts again within the same page and time limits. A server that keeps changing can be unavailable for that run. Other ready servers remain usable.
 
