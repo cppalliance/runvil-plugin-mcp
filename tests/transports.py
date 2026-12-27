@@ -236,9 +236,20 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
+class PersistentHandler(Handler):
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+
+    def setup(self):
+        super().setup()
+        self.server.connections.append(self.client_address)
+
+
 @contextmanager
-def http_server(lifecycle="modern"):
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+def http_server(lifecycle="modern", *, persistent=False):
+    handler = PersistentHandler if persistent else Handler
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        server.connections = []
         server.lifecycle = lifecycle
         server.capabilities = None
         server.repeat_cursor = False
@@ -589,6 +600,19 @@ return result.values[1]
             error = self.invoke("--workspace", "prompts", "client.md", "--plugin", LIB, success=False)
             self.assertIn("did not finish starting within 1 second", error)
             self.assertEqual(server.methods, ["server/discover", "tools/list"])
+
+    def test_sequential_http_calls_reuse_a_connection(self):
+        self.script("""\
+for i = 1, 12 do
+    assert(tools.call("mcp/docs__greet") == "hello from http")
+end
+return "done"
+""")
+        with http_server(persistent=True) as server:
+            self.docs_only(server, {"tools": {}})
+            self.assertIn("done", self.invoke("--workspace", "prompts", "client.md", "--plugin", LIB))
+            self.assertEqual(server.methods, ["server/discover", "tools/list"] + ["tools/call"] * 12)
+            self.assertEqual(len(server.connections), 1)
 
     def test_call_timeout_releases_server_capacity_for_the_next_operation(self):
         self.script("""\

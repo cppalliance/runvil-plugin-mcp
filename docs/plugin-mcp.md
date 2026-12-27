@@ -215,6 +215,8 @@ Limits apply to live calls. Replay uses the recorded answers. A bad setting make
 
 The first run selecting a server starts its connection. Later runs in the same application share that connection. Both transports try `server/discover` for 2026-07-28 and fall back to `initialize` for older servers. Supported handshake revisions are 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05. For HTTP use Streamable HTTP rather than the earlier standalone SSE transport.
 
+Each HTTP server has its own connection pool. If the server supports keep-alive, the client can reuse up to two idle connections for 30 seconds. This saves connection setup, even for stateless MCP requests. It does not change the rule against resubmitting a failed tool call.
+
 By default each startup attempt has 2 minutes to negotiate and list tools. A required Pack waits for the first attempts. If some servers fail, the others remain usable. If all selected servers fail, preparation reports their reasons. An optional Pack takes only servers ready at snapshot time. Check `mcp:servers()` to see which servers are available.
 
 - Application: up to 128 configured servers.

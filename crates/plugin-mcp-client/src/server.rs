@@ -702,8 +702,7 @@ async fn maintain_catalog(
 
 /// Connects to `entry`, the server named `server` in the configuration,
 /// and publishes `Ready` or `Failed` on `state`, giving each attempt
-/// `deadline`. Failure to build the HTTP client ends the task. After a
-/// handshake or listing failure it logs the reason, waits [`retry_delay`],
+/// `deadline`. After a handshake or listing failure it publishes the reason, waits [`retry_delay`],
 /// and tries again until an attempt succeeds. Then it keeps the
 /// connection open until the task is aborted or the transport ends.
 /// A closed transport publishes failure before the next reconnect attempt.
@@ -713,17 +712,8 @@ pub(crate) async fn run(
     deadline: Duration,
     state: watch::Sender<State>,
 ) {
-    let Ok(client) = reqwest::Client::builder()
-        .pool_max_idle_per_host(0)
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .build()
-    else {
-        let reason = "the MCP HTTP client could not be initialized".to_owned();
-
-        state.send_replace(State::Failed(reason));
-        return;
-    };
+    // Construct the pool only for HTTP and keep it scoped to one destination.
+    let mut http = None;
     let mut failures = 0;
     loop {
         let (gate_tx, gate_rx) = watch::channel(StartupGate::Active);
@@ -740,6 +730,19 @@ pub(crate) async fn run(
             };
             let service = match &entry {
                 Destination::Remote(remote) => {
+                    let client = match &http {
+                        Some(client) => client,
+                        None => {
+                            let client = reqwest::Client::builder()
+                                .pool_max_idle_per_host(2)
+                                .pool_idle_timeout(Duration::from_secs(30))
+                                .redirect(reqwest::redirect::Policy::none())
+                                .retry(reqwest::retry::never())
+                                .build()
+                                .map_err(|_| "the MCP HTTP client could not be initialized")?;
+                            http.insert(client)
+                        }
+                    };
                     config
                         .serve_with_lifecycle(
                             StreamableHttpClientTransport::with_client(
