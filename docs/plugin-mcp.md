@@ -112,7 +112,9 @@ Each startup attempt has 2 minutes to negotiate and list tools. A required Pack 
 
 Each run freezes its tool names, schemas and routes. When a listing page's `ttlMs` expires, the next required run waits for a refreshed catalog. Concurrent requests for the same expired listing share the refresh. A zero lifetime allows the current snapshot and asks for a fresh listing on the next run. An optional Pack can use the last complete listing while a refresh starts.
 
-A `notifications/tools/list_changed` message also marks a listing stale. The client accepts direct notifications from older servers. It requests `subscriptions/listen` from modern servers advertising tool list changes. If the subscription is unavailable, cache expiration still applies. Older servers without cache hints or change notifications keep their listing until reconnection.
+A `notifications/tools/list_changed` message also marks a listing stale. The client accepts direct notifications from older servers. It requests `subscriptions/listen` from modern servers advertising tool list changes and rechecks the listing after acknowledgment. If the subscription is unavailable, cache expiration still applies. Older servers without cache hints or change notifications keep their listing until reconnection.
+
+If a list changes during pagination, the client discards the partial list and starts again within the same page and time limits. A server that keeps changing can be unavailable for that run. Other ready servers remain usable.
 
 Offline replay restores the frozen catalog and the recorded answers without contacting the servers. Hosts can set `mcpDeferred` for a continuation to postpone connection startup until live work. A live call checks the server selection, destination, tool name and input schema again. Start a new run if the tool changed.
 

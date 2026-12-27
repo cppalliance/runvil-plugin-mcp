@@ -124,6 +124,10 @@ impl Session {
         if stream.acknowledged().tools_list_changed != Some(true) {
             return;
         }
+        // A change between the initial listing and the acknowledgment could
+        // have gone unseen. Refresh once on demand, including RMCP's pages.
+        peer.clear_response_cache().await;
+        self.changes.fetch_add(1, Ordering::Release);
         while let Ok(Some(notification)) = stream.next().await {
             if matches!(
                 notification,
@@ -142,6 +146,7 @@ pub(crate) struct Ready {
     refresh: Arc<Notify>,
     generation: usize,
     expires: Option<Instant>,
+    single_use: bool,
     used: AtomicBool,
     pub(crate) peer: Peer<RoleClient>,
     /// Shared [`ToolInfo`] definitions for every listed MCP tool, keyed by tool name.
@@ -153,10 +158,14 @@ impl Ready {
         self.used.store(true, Ordering::Release);
     }
 
-    fn stale(&self) -> bool {
+    pub(crate) fn invalidated(&self) -> bool {
         self.generation != self.session.changes.load(Ordering::Acquire)
-            || (self.used.load(Ordering::Acquire)
-                && self.expires.is_some_and(|expiry| Instant::now() >= expiry))
+    }
+
+    fn stale(&self) -> bool {
+        self.invalidated()
+            || self.expires.is_some_and(|expiry| Instant::now() >= expiry)
+            || (self.single_use && self.used.load(Ordering::Acquire))
     }
 }
 
@@ -176,6 +185,9 @@ impl Server {
     /// same stale listing shares one notification and one replacement.
     pub(crate) async fn prepare(&self, required: bool) {
         let mut rx = self.state.clone();
+        if required && rx.wait_for(|state| !state.pending()).await.is_err() {
+            return;
+        }
         let refreshing = match &*rx.borrow_and_update() {
             State::Ready(ready) if ready.stale() => {
                 ready.refresh.notify_one();
@@ -183,10 +195,7 @@ impl Server {
             }
             _ => false,
         };
-        if required {
-            if refreshing && rx.changed().await.is_err() {
-                return;
-            }
+        if required && refreshing && rx.changed().await.is_ok() {
             let _ = rx.wait_for(|state| !state.pending()).await;
         }
     }
@@ -552,21 +561,41 @@ async fn list_ready(
     let mut seen = HashSet::new();
     let mut budget = ListingBudget::default();
     // A notification during pagination must also invalidate this generation.
-    let generation = session.changes.load(Ordering::Acquire);
+    let mut generation = session.changes.load(Ordering::Acquire);
     let modern = peer
         .peer_info()
         .is_some_and(|p| !p.protocol_version.has_initialize());
     let mut expires: Option<Instant> = None;
+    let mut single_use = false;
     for _ in 0..MAX_TOOL_PAGES {
         let result = peer
             .list_tools(Some(PaginatedRequestParams::default().with_cursor(cursor)))
             .await
             .map_err(|e| format!("listing MCP tools failed: {}", service_cause(&e)))?;
+        let current = session.changes.load(Ordering::Acquire);
+        if generation != current {
+            // Restart within the same page and time budgets. A cursor from
+            // before the change cannot describe the new catalog reliably.
+            peer.clear_response_cache().await;
+            generation = current;
+            catalog.clear();
+            seen.clear();
+            budget = ListingBudget::default();
+            expires = None;
+            single_use = false;
+            cursor = None;
+            continue;
+        }
         // A snapshot is only as fresh as its earliest expiring page. Older
         // servers predate cache hints and keep their connection lifetime.
-        if let Some(ms) = result.ttl_ms.or(modern.then_some(0)) {
-            let expiry = Instant::now() + Duration::from_millis(ms.min(86_400_000));
-            expires = Some(expires.map_or(expiry, |old| old.min(expiry)));
+        match result.ttl_ms {
+            Some(0) => single_use = true,
+            None => single_use |= modern,
+            Some(ms) => {
+                let expiry =
+                    Instant::now() + Duration::from_millis(ms).min(Duration::from_hours(24));
+                expires = Some(expires.map_or(expiry, |old| old.min(expiry)));
+            }
         }
         for tool in result.tools {
             let info = mcp_tool_info(namespace, tool);
@@ -583,6 +612,7 @@ async fn list_ready(
                 refresh: Arc::default(),
                 generation,
                 expires,
+                single_use,
                 used: AtomicBool::new(false),
             });
         };
@@ -1050,7 +1080,13 @@ mod tests {
         };
         let list = || list_ready("demo", service.peer(), session.clone());
         let (old, ()) = tokio::join!(list(), answer(&mut io, "old"));
-        let old = old.unwrap();
+        let mut old = old.unwrap();
+        let expiry = old.expires.replace(Instant::now());
+        assert!(
+            old.stale(),
+            "a positive lifetime can expire before first use"
+        );
+        old.expires = expiry;
         old.mark_used();
         assert!(!old.stale());
         let check = async {
@@ -1064,13 +1100,47 @@ mod tests {
                 params["_meta"] = json!({"io.modelcontextprotocol/subscriptionId":req["id"]});
                 write(&mut io, json!({"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged",
                     "params":{"_meta":params["_meta"],"notifications":req["params"]["notifications"]}})).await;
+                while !old.invalidated() {
+                    tokio::task::yield_now().await;
+                }
             }
+            let before = session.changes.load(Ordering::Acquire);
             write(&mut io, json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":params})).await;
-            while !old.stale() {
+            while session.changes.load(Ordering::Acquire) == before {
                 tokio::task::yield_now().await;
             }
-            let (new, ()) = tokio::join!(list(), answer(&mut io, "new"));
-            assert!(new.unwrap().catalog.contains_key("new"));
+            let interrupted = async {
+                let first = request(&mut io, "tools/list").await;
+                write(
+                    &mut io,
+                    json!({"jsonrpc":"2.0","id":first["id"],"result":{
+                        "resultType":"complete","ttlMs":60000,"cacheScope":"public",
+                        "tools":[{"name":"obsolete","inputSchema":{"type":"object"}}],
+                        "nextCursor":"old-page"
+                    }}),
+                )
+                .await;
+                let second = request(&mut io, "tools/list").await;
+                assert_eq!(second["params"]["cursor"], "old-page");
+                let before = session.changes.load(Ordering::Acquire);
+                write(&mut io, json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":params})).await;
+                while session.changes.load(Ordering::Acquire) == before {
+                    tokio::task::yield_now().await;
+                }
+                write(
+                    &mut io,
+                    json!({"jsonrpc":"2.0","id":second["id"],"result":{
+                        "resultType":"complete","ttlMs":60000,"cacheScope":"public","tools":[]
+                    }}),
+                )
+                .await;
+                answer(&mut io, "new").await;
+            };
+            let (new, ()) = tokio::join!(list(), interrupted);
+            let new = new.unwrap();
+            assert_eq!(new.catalog.len(), 1);
+            assert!(new.catalog.contains_key("new"));
+            assert!(!new.invalidated());
             assert!(old.catalog.contains_key("old"));
         };
         tokio::select! {

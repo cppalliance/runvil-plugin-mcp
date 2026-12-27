@@ -353,12 +353,19 @@ impl Access {
         if self.servers.deferred {
             self.start_selected();
         }
-        let waits = self
+        let selected = self
             .allowed
             .iter()
-            .filter_map(|k| self.servers.connections.get(k))
-            .map(|server| server.prepare(required));
-        futures_util::future::join_all(waits).await;
+            .filter_map(|k| self.servers.connections.get(k));
+        futures_util::future::join_all(selected.clone().map(|s| s.prepare(required))).await;
+        if required {
+            // A different server may still have been starting when the first
+            // one changed. Allow one shared catch-up, not an unbounded loop.
+            let invalidated = selected.filter(
+                |s| matches!(&*s.state.borrow(), State::Ready(ready) if ready.invalidated()),
+            );
+            futures_util::future::join_all(invalidated.map(|s| s.prepare(true))).await;
+        }
         let mut catalog = RunCatalog::default();
         let mut failed = Vec::new();
         for namespace in &self.allowed {
@@ -367,6 +374,12 @@ impl Access {
             };
             let value = server.state.borrow();
             let ready = match &*value {
+                State::Ready(ready) if required && ready.invalidated() => {
+                    failed.push(format!(
+                        "{namespace}: MCP tool listing changed during startup"
+                    ));
+                    continue;
+                }
                 State::Ready(ready) if !value.pending() => ready,
                 State::Failed(reason) => {
                     failed.push(format!("{namespace}: {reason}"));
