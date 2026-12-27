@@ -1,17 +1,10 @@
 //! Project the public MCP fields into Lua records. Resource URIs go back
 //! to their originating server; the plugin never dereferences them locally.
 
-use super::failed;
+use super::{failed, record};
 use rmcp::model::{Annotations, Resource, ResourceContents, ResourceTemplate};
 use runvil_plugin_sdk::ToolError;
 use serde_json::{Value, json};
-
-pub(super) fn record(mut object: Value) -> Value {
-    if let Value::Object(fields) = &mut object {
-        fields.retain(|_, value| !value.is_null());
-    }
-    object
-}
 
 fn annotations(value: Annotations) -> Value {
     record(json!({

@@ -14,7 +14,10 @@ import unittest
 
 MODERN = "2026-07-28"
 LEGACY = "2025-11-25"
-SCRIPT_HELPERS = ("structured", "instructions", "resources", "resource_templates", "read_resource")
+SCRIPT_HELPERS = (
+    "structured", "instructions", "resources", "resource_templates", "read_resource",
+    "prompts", "get_prompt", "complete",
+)
 
 
 def reply(request, transport, lifecycle="modern"):
@@ -84,11 +87,43 @@ def reply(request, transport, lifecycle="modern"):
             {"uri": uri, "mimeType": "image/png", "blob": "YWJj", "_meta": {"private": True}},
             {"uri": uri, "mimeType": "text/markdown", "text": f"Guide via {transport}"},
         ]}
+    elif method == "prompts/list":
+        if request.get("params", {}).get("cursor") == "review-page":
+            result = {"prompts": [{
+                "name": "review", "title": "Review", "description": "Review one change",
+                "arguments": [{"name": "language", "required": True}], "_meta": {"private": True},
+            }]}
+        else:
+            result = {"prompts": [{"name": "intro"}], "nextCursor": "review-page"}
+    elif method == "prompts/get":
+        language = request["params"].get("arguments", {}).get("language", "plain text")
+        result = {"description": "Preview", "_meta": {"private": True}, "messages": [
+            {"role": "user", "content": {
+                "type": "text", "text": f"Review in {language}", "_meta": {"private": True},
+            }},
+            {"role": "assistant", "content": {"type": "image", "data": "YWJj", "mimeType": "image/png"}},
+            {"role": "user", "content": {"type": "audio", "data": "YWJj", "mimeType": "audio/wav"}},
+            {"role": "user", "content": {"type": "resource", "resource": {
+                "uri": "docs://intro", "text": "Embedded", "_meta": {"private": True},
+            }}},
+            {"role": "user", "content": {
+                "type": "resource_link", "name": "intro", "uri": "docs://intro",
+            }},
+        ]}
+    elif method == "completion/complete":
+        prefix = request["params"]["argument"]["value"]
+        if prefix == "Ru":
+            completion = {"values": ["Rust", "Ruby"], "total": 3, "hasMore": True}
+        elif prefix == "oversize":
+            completion = {"values": ["extra"] * 101}
+        else:
+            completion = {"values": []}
+        result = {"completion": completion}
     else:
         result = {}
     if lifecycle == "modern":
         result["resultType"] = "complete"
-        if method in ("tools/list", "resources/list", "resources/templates/list", "resources/read"):
+        if method in ("tools/list", "resources/list", "resources/templates/list", "resources/read", "prompts/list"):
             result.update(ttlMs=0, cacheScope="private")
     return {"jsonrpc": "2.0", "id": request["id"], "result": result}
 
@@ -380,6 +415,13 @@ assert(#mcp:servers() == 1 and mcp:servers()[1] == "docs")
 assert(mcp:server("docs").tool_count == 0 and #mcp:tools("docs") == 0)
 assert(mcp:server("docs").capabilities.resources and not mcp:server("docs").capabilities.tools)
 assert(mcp:server("docs").instructions == nil and tools.get("mcp/structured") == nil)
+for _, server in ipairs(mcp:servers()) do
+    mcp:offer(server)
+    mcp:offer_dynamic(server)
+end
+assert(not pcall(function() mcp:offer("docs", "unknown") end))
+assert(not pcall(function() mcp:offer("docs", {}) end))
+assert(not pcall(function() mcp:offer_dynamic("missing") end))
 assert(not pcall(tools.call, "mcp/instructions", {server="demo"}))
 """ + self.example('"mcp/instructions"'))
         args = ["--workspace", "prompts", "--plugin", LIB, "--journal", "instructions.db"]
@@ -436,6 +478,84 @@ return tools.call("mcp/resources", {server="docs"})
             self.assertIn("repeated MCP listing cursor", error)
             self.assertEqual(server.methods, ["server/discover", "resources/list", "resources/list"])
 
+    def test_prompt_and_completion_examples_from_help_replay_offline(self):
+        complete = self.example('"mcp/complete"')
+        review = self.example('"mcp/prompts"')
+        self.script(f"""local function pick()
+{complete}
+end
+assert(pick() == "Rust")
+{review}""")
+        args = ["--workspace", "prompts", "--plugin", LIB, "--journal", "prompts.db"]
+        with http_server() as server:
+            self.docs_only(server, {"prompts": {}, "completions": {}})
+            self.assertIn("Review in Rust", self.invoke("client.md", *args))
+            self.assertEqual(server.methods, ["server/discover", "completion/complete",
+                                              "prompts/list", "prompts/list", "prompts/get"])
+            self.assertEqual(server.requests[1]["params"]["ref"], {"type": "ref/prompt", "name": "review"})
+            self.assertEqual(server.requests[-1]["params"]["arguments"], {"language": "Rust"})
+            self.assertEqual(server.mcp_headers[-1]["mcp-name"], "review")
+            self.assertEqual(server.rounds, [])
+        self.config.unlink()
+        self.assertIn("Review in Rust", self.invoke("replay", "1", *args, "--offline"))
+
+    def test_prompt_only_legacy_server_and_mixed_messages(self):
+        self.script("""\
+assert(#mcp:tools("docs") == 0)
+local prompts = tools.call("mcp/prompts", {server="docs"})
+assert(#prompts == 2 and #prompts[1].arguments == 0)
+local p = prompts[2]
+assert(p.name == "review" and p.title == "Review" and p._meta == nil)
+assert(p.arguments[1].name == "language" and p.arguments[1].required)
+assert(not pcall(tools.call, "mcp/resources", {server="docs"}))
+assert(not pcall(tools.call, "mcp/complete", {server="docs", prompt=p.name, argument="language"}))
+assert(not pcall(tools.call, "mcp/get_prompt", {server="docs", name=p.name, arguments={language=1}}))
+local result = tools.call("mcp/get_prompt", {server="docs", name=prompts[1].name})
+local m = result.messages
+assert(result._meta == nil and result.description == "Preview" and #m == 5)
+assert(m[1].content._meta == nil and m[1].content.text == "Review in plain text")
+assert(m[2].role == "assistant" and m[2].content.type == "image" and m[2].content.data == "YWJj")
+assert(m[3].content.type == "audio" and m[3].content.mime_type == "audio/wav")
+assert(m[4].content.resource._meta == nil and m[4].content.resource.text == "Embedded")
+assert(m[5].content.type == "resource_link")
+return m[5].content.uri
+""")
+        with http_server("legacy") as server:
+            self.docs_only(server, {"prompts": {}})
+            output = self.invoke("--workspace", "prompts", "client.md", "--plugin", LIB)
+            self.assertIn("docs://intro", output)
+            self.assertEqual(server.methods[3:], ["prompts/list", "prompts/list", "prompts/get"])
+            self.assertNotIn("arguments", server.requests[-1]["params"])
+
+    def test_completion_references_context_and_validation(self):
+        self.script("""\
+local call = tools.call
+local q = {server="docs", argument="language", value="Ru", prompt="review"}
+local result = call("mcp/complete", q)
+assert(#result.values == 2 and result.total == 3 and result.has_more == true)
+q.uri_template = call("mcp/resource_templates", {server="docs"})[1].uri_template
+assert(not pcall(call, "mcp/complete", q))
+q.prompt = nil
+q.argument = "chapter"
+q.value = nil
+q.context = {section="basics"}
+local empty = call("mcp/complete", q)
+assert(#empty.values == 0 and empty.total == nil and empty.has_more == nil)
+q.value = "oversize"
+assert(not pcall(call, "mcp/complete", q))
+q.uri_template = nil
+assert(not pcall(call, "mcp/complete", q))
+return result.values[1]
+""")
+        with http_server() as server:
+            self.docs_only(server, {"resources": {}, "prompts": {}, "completions": {}})
+            self.assertIn("Rust", self.invoke("--workspace", "prompts", "client.md", "--plugin", LIB))
+            calls = [r["params"] for r in server.requests if r["method"] == "completion/complete"]
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(calls[1]["ref"], {"type": "ref/resource", "uri": "docs://{chapter}"})
+            self.assertEqual(calls[1]["argument"], {"name": "chapter", "value": ""})
+            self.assertEqual(calls[1]["context"], {"arguments": {"section": "basics"}})
+
     def test_dynamic_help_comes_from_the_exported_plugin(self):
         with http_server() as server:
             self.configure(server)
@@ -459,6 +579,20 @@ return tools.call("mcp/resources", {server="docs"})
         self.assertEqual(
             self.help_text(candidate, "--no-user-plugins", "--no-system-plugins"),
             self.help_text(AGENT, "--plugin", LIB, "--no-default-plugins"),
+        )
+        # An older linked plugin sees the original calls. The candidate can
+        # inspect the restored routes, but must not invent new recorded tools.
+        inspect = """\
+if mcp.describe then
+    local info = mcp:describe("demo", "greet")
+    assert(info.name == "greet" and info.description == "Greet")
+    if mcp:server("demo") == nil then
+        assert(tools.get("mcp/instructions") == nil and tools.get("mcp/resources") == nil)
+    end
+end
+"""
+        (self.workspace / "client.md").write_text(
+            PROMPT.replace("tools.offer_dynamic", inspect + "tools.offer_dynamic"), encoding="utf8",
         )
         args = ["--workspace", "prompts", "--journal", "upgrade.db"]
         with http_server() as server:

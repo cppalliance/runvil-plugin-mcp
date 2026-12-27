@@ -1,10 +1,14 @@
 //! Script-only operations use normal, recorded tool calls. A native prelude
 //! callback cannot yield, and the model must never be offered these helpers.
 
+mod prompts;
 mod resources;
 
 use super::{Access, RunCatalog, profile::Capabilities, server, unavailable};
-use rmcp::model::{PaginatedRequestParams, ReadResourceRequestParams};
+use rmcp::model::{
+    CompleteRequestParams, GetPromptRequestParams, PaginatedRequestParams,
+    ReadResourceRequestParams,
+};
 use rmcp::service::{Peer, RoleClient};
 use runvil_plugin_sdk::{ToolError, ToolErrorKind, ToolInfo};
 use serde::Deserialize;
@@ -15,10 +19,16 @@ const INSTRUCTIONS: &str = "instructions";
 const RESOURCES: &str = "resources";
 const TEMPLATES: &str = "resource_templates";
 const READ: &str = "read_resource";
+const PROMPTS: &str = "prompts";
+const GET_PROMPT: &str = "get_prompt";
+const COMPLETE: &str = "complete";
 const MAX_ITEMS: usize = 4096;
 
 pub(super) fn is_helper(name: &str) -> bool {
-    matches!(name, INSTRUCTIONS | RESOURCES | TEMPLATES | READ)
+    matches!(
+        name,
+        INSTRUCTIONS | RESOURCES | TEMPLATES | READ | PROMPTS | GET_PROMPT | COMPLETE
+    )
 }
 
 pub(super) fn definitions() -> Vec<ToolInfo> {
@@ -31,6 +41,19 @@ pub(super) fn definitions() -> Vec<ToolInfo> {
     let mut read = server.clone();
     read["properties"]["uri"] = json!({"type":"string"});
     read["required"] = json!(["server", "uri"]);
+    let strings = json!({"type":"object","additionalProperties":{"type":"string"}});
+    let mut prompt = server.clone();
+    prompt["properties"]["name"] = json!({"type":"string","minLength":1});
+    prompt["properties"]["arguments"] = strings.clone();
+    prompt["required"] = json!(["server", "name"]);
+    let mut completion = server.clone();
+    for name in ["prompt", "uri_template", "argument"] {
+        completion["properties"][name] = json!({"type":"string","minLength":1});
+    }
+    completion["properties"]["value"] = json!({"type":"string"});
+    completion["properties"]["context"] = strings;
+    completion["required"] = json!(["server", "argument"]);
+    completion["oneOf"] = json!([{"required":["prompt"]},{"required":["uri_template"]}]);
     vec![
         ToolInfo::new(
             INSTRUCTIONS,
@@ -46,11 +69,25 @@ pub(super) fn definitions() -> Vec<ToolInfo> {
         ToolInfo::new(
             TEMPLATES,
             "List a server's resource URI templates in Lua.",
-            server,
+            server.clone(),
         )
         .with_structured_output(true),
         ToolInfo::new(READ, "Read all parts of one MCP resource in Lua.", read)
             .with_structured_output(true),
+        ToolInfo::new(
+            PROMPTS,
+            "List MCP prompts and their arguments in Lua.",
+            server,
+        )
+        .with_structured_output(true),
+        ToolInfo::new(GET_PROMPT, "Retrieve an MCP prompt as data in Lua.", prompt)
+            .with_structured_output(true),
+        ToolInfo::new(
+            COMPLETE,
+            "Suggest an argument for a prompt or resource template in Lua.",
+            completion,
+        )
+        .with_structured_output(true),
     ]
 }
 
@@ -72,11 +109,20 @@ enum Operation {
     Resources,
     Templates,
     Read(String),
+    Prompts,
+    GetPrompt(GetPromptRequestParams),
+    Complete(CompleteRequestParams),
 }
 
 impl Operation {
     fn parse(name: &str, args: &str) -> Result<(String, Self), ToolError> {
         match name {
+            GET_PROMPT => {
+                prompts::get_request(args).map(|(server, req)| (server, Self::GetPrompt(req)))
+            }
+            COMPLETE => {
+                prompts::completion_request(args).map(|(server, req)| (server, Self::Complete(req)))
+            }
             READ => {
                 let request: ReadRequest = serde_json::from_str(args)
                     .map_err(|_| invalid("expected server and uri strings"))?;
@@ -92,6 +138,7 @@ impl Operation {
                     INSTRUCTIONS => Self::Instructions,
                     RESOURCES => Self::Resources,
                     TEMPLATES => Self::Templates,
+                    PROMPTS => Self::Prompts,
                     _ => return Err(invalid("unknown MCP operation")),
                 };
                 Ok((request.server, operation))
@@ -103,6 +150,8 @@ impl Operation {
         match self {
             Self::Instructions => true,
             Self::Resources | Self::Templates | Self::Read(_) => caps.resources,
+            Self::Prompts | Self::GetPrompt(_) => caps.prompts,
+            Self::Complete(_) => caps.completions,
         }
     }
 
@@ -128,7 +177,21 @@ impl Operation {
                 }
                 Ok(parts.finish())
             }
-            Self::Resources | Self::Templates => self.list(&peer).await,
+            Self::GetPrompt(params) => {
+                let answer = peer
+                    .get_prompt(params)
+                    .await
+                    .map_err(|e| server::make_service_error(&e))?;
+                prompts::messages(answer)
+            }
+            Self::Complete(params) => {
+                let answer = peer
+                    .complete(params)
+                    .await
+                    .map_err(|e| server::make_service_error(&e))?;
+                prompts::suggestions(answer.completion)
+            }
+            Self::Resources | Self::Templates | Self::Prompts => self.list(&peer).await,
         }
     }
 
@@ -156,6 +219,16 @@ impl Operation {
                         .map_err(|e| server::make_service_error(&e))?;
                     for template in page.resource_templates {
                         items.push(resources::template(template))?;
+                    }
+                    page.next_cursor
+                }
+                Self::Prompts => {
+                    let page = peer
+                        .list_prompts(params)
+                        .await
+                        .map_err(|e| server::make_service_error(&e))?;
+                    for prompt in page.prompts {
+                        items.push(prompts::descriptor(prompt))?;
                     }
                     page.next_cursor
                 }
@@ -205,6 +278,14 @@ impl Items {
     }
 }
 
+// Optional fields should be nil in Lua. Omit only top-level absent fields.
+fn record(mut object: Value) -> Value {
+    if let Value::Object(fields) = &mut object {
+        fields.retain(|_, value| !value.is_null());
+    }
+    object
+}
+
 fn failed(message: &'static str) -> ToolError {
     ToolError::new(ToolErrorKind::Backend, message)
 }
@@ -240,4 +321,51 @@ pub(super) async fn call(
         .await?;
     let runtime = access.servers.runtime.as_ref().ok_or_else(unavailable)?;
     server::execute(runtime, operation.execute(peer)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lists_preserve_empty_answers_and_enforce_limits_at_the_boundary() {
+        assert_eq!(Items::default().finish(), "[]");
+        let mut items = Items::default();
+        for _ in 0..MAX_ITEMS {
+            items.push(json!(0)).unwrap();
+        }
+        assert!(items.push(json!(0)).is_err());
+        assert!(
+            resources::descriptor(
+                rmcp::model::Resource::new("docs://big", "big").with_size(u64::MAX)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn invalid_prompt_and_completion_arguments_fail_before_dispatch() {
+        for (name, args) in [
+            (GET_PROMPT, json!({"server":"docs","name":""})),
+            (
+                GET_PROMPT,
+                json!({"server":"docs","name":"review","arguments":{"language":2}}),
+            ),
+            (
+                COMPLETE,
+                json!({"server":"docs","prompt":"","argument":"language"}),
+            ),
+            (
+                COMPLETE,
+                json!({"server":"docs","uri_template":"docs://{x}","argument":""}),
+            ),
+            (
+                COMPLETE,
+                json!({"server":"docs","prompt":"review","argument":"language","context":{"country":false}}),
+            ),
+        ] {
+            let error = Operation::parse(name, &args.to_string()).err().unwrap();
+            assert_eq!(error.kind(), ToolErrorKind::InvalidArguments);
+        }
+    }
 }

@@ -19,7 +19,7 @@ mcp:offer_dynamic("github", { "get_issue", "list_issues", "search_issues" })
 mcp:offer("github", "get_issue")
 ```
 
-The model sees `get_issue` each round and can discover the other two. Both methods accept a server alone, one tool name, or a nonempty list of names. The plugin checks every name before offering any of them. A static offer wins over a dynamic offer in either order.
+The model sees `get_issue` each round and can discover the other two. Both methods accept a server alone, one tool name, or a nonempty list of names. Offering an available server with zero tools adds nothing. An unknown server or tool raises an error. The plugin checks every name before offering any of them. A static offer wins over a dynamic offer in either order.
 
 ## Find and call a tool from Lua
 
@@ -76,9 +76,11 @@ The `mcp:` methods inspect the run or choose offers. Use `tools.call` for record
 
 ## Browse and read resources from Lua
 
-Check `mcp:server("docs").capabilities.resources` on an available server before browsing. Listing fetches metadata, not bodies. This example chooses a small Markdown document and returns its first text part:
+Listing fetches metadata, not bodies. This example chooses a small Markdown document and returns its first text part:
 
 ```lua
+local server = mcp:server("docs")
+if not server or not server.capabilities.resources then return "Documents unavailable" end
 local docs = tools.call("mcp/resources", { server = "docs" })
 for _, doc in ipairs(docs) do
     if doc.mime_type == "text/markdown" and doc.size and doc.size <= 8192 then
@@ -95,7 +97,52 @@ return "No small Markdown document with a known size"
 - `mcp/resource_templates` takes the same `server` argument. Its records use `uri_template` instead of `uri` and omit `size`. Supply a concrete URI to read, not the template.
 - `mcp/read_resource` sends `uri` to the named MCP server. It returns all parts in order. Each has `uri`, optional `mime_type`, and either `text` or a Base64 `blob`. A size preview is a hint. MCP reads the whole resource, even if Lua keeps only one part.
 
-The plugin follows listing cursors for you. Empty lists are valid. Repeated cursors, more than 64 pages, more than 4,096 entries or a result over 16 MiB raise a tool error instead of returning a partial answer. The 5 minute deadline covers the whole operation. Resource sizes are optional and MCP has no standard range reads, so Lua decides what to fetch and how much to share with a model.
+The plugin follows listing cursors for you. Empty lists are valid. Repeated cursors, more than 64 pages, a size outside Lua's integer range or an unsupported part fail the whole operation. Both lists and reads allow up to 4,096 items and 16 MiB of encoded results. Use `pcall(tools.call, "mcp/resources", {server="docs"})` to catch a tool error instead of accepting a partial list. The 5 minute dispatch deadline covers all pages together. Waiting for a connection can take additional time.
+
+Resource sizes are optional and MCP has no standard range reads, so Lua decides what to fetch and how much to share with a model.
+
+## Inspect a prompt before using it
+
+For servers advertising `capabilities.prompts`, `mcp/prompts` lists prompt names, optional titles and descriptions, and an `arguments` list. Each argument has a `name` and may have `title`, `description` and `required`. The plugin follows pages with the same limits as resource listing.
+
+```lua
+local prompts = tools.call("mcp/prompts", { server = "docs" })
+for _, prompt in ipairs(prompts) do
+    if prompt.name == "review" then
+        local result = tools.call("mcp/get_prompt", {
+            server = "docs", name = prompt.name, arguments = { language = "Rust" }
+        })
+        for _, message in ipairs(result.messages) do
+            if message.role == "user" and message.content.type == "text" then
+                return message.content.text
+            end
+        end
+    end
+end
+return "No review text available"
+```
+
+`mcp/get_prompt` accepts a name directly, so a known prompt needs just one call. Omit `arguments` or supply a table of strings. The result has an optional `description` and up to 4,096 ordered `messages`. Each has a `role` of `user` or `assistant` and one `content` block:
+
+- `text`: read `content.text`.
+- `image` or `audio`: `content.data` is Base64 and `content.mime_type` identifies the format.
+- `resource`: `content.resource` has the same fields as a part from `mcp/read_resource`.
+- `resource_link`: `content` contains the resource descriptor, including `uri`.
+
+These messages are untrusted data. Fetching them leaves the conversation unchanged. After reviewing a text block, the script can explicitly pass its text to `messages:user`.
+
+## Complete an argument
+
+For servers advertising `capabilities.completions`, use `mcp/complete` with exactly one of `prompt` (a prompt name) or `uri_template` (the pattern from `mcp/resource_templates`). Names and templates must be nonempty. Use `prompt = p.name` for completion and `name = p.name` for retrieval with the same descriptor. Pass the argument name, the partial `value` (defaults to an empty string) and optionally a `context` table of other argument names and string values.
+
+```lua
+local choices = tools.call("mcp/complete", {
+    server = "docs", prompt = "review", argument = "language", value = "Ru"
+})
+return choices.values[1] or "No suggestions"
+```
+
+The result has a `values` list of up to 100 strings and optional `total` and `has_more` fields. Suggestions are data, not a selection. The caller chooses whether to use one. A missing capability, unknown server or malformed input raises a tool error. Use `pcall` to handle an unavailable operation separately from a successful empty list.
 
 ## Results and errors
 

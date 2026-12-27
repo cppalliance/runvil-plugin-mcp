@@ -261,7 +261,9 @@ fn select<'a>(
         }
         Some(arg) => vec![resolve(&lua.string_str(*arg)?)?],
     };
-    if ids.is_empty() {
+    // A whole-server offer may legitimately select zero tools. An explicit
+    // empty selection or an unknown server still signals an authoring error.
+    if ids.is_empty() && (args.len() != 2 || !index.catalog()?.profiles.contains_key(&namespace)) {
         return Err(unknown());
     }
     let target = lua.from_json(who, &serde_json::json!(ids).to_string())?;

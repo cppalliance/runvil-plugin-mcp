@@ -73,7 +73,7 @@ impl Plugin for Mcp {
     const NAME: &'static str = "mcp";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
     const PACKS: &'static [PackInfo] = &[PackInfo::new("runvil/mcp")
-        .description("Call permitted MCP servers and promote individual tools or whole namespaces")
+        .description("Use MCP tools, resources, prompts and completions from Lua. Offer selected tools to models.")
         .help(include_str!("../../../docs/plugin-mcp.md"))];
 
     fn load() -> Result<Self, Refusal> {
