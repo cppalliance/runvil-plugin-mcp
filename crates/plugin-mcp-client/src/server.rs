@@ -42,7 +42,7 @@ pub(crate) const STARTUP_DEADLINE: Duration = Duration::from_mins(2);
 const CALL_DEADLINE: Duration = Duration::from_mins(5);
 
 /// Maximum `tools/list` pages accepted from one MCP server.
-const MAX_TOOL_PAGES: usize = 64;
+pub(super) const MAX_LIST_PAGES: usize = 64;
 
 /// Maximum tools accepted from one MCP server across all pages.
 const MAX_TOOLS: usize = 1_000;
@@ -585,7 +585,7 @@ async fn list_ready(
     }
     let mut expires: Option<Instant> = None;
     let mut single_use = false;
-    for _ in 0..MAX_TOOL_PAGES {
+    for _ in 0..MAX_LIST_PAGES {
         let result = peer
             .list_tools(Some(PaginatedRequestParams::default().with_cursor(cursor)))
             .await
@@ -813,7 +813,7 @@ fn service_cause(error: &ServiceError) -> &'static str {
 }
 
 /// Distinguish correctable arguments from server refusals and transport failures.
-fn make_service_error(error: &ServiceError) -> Error {
+pub(super) fn make_service_error(error: &ServiceError) -> Error {
     let code = match error {
         ServiceError::McpError(e) if e.code == rmcp::model::ErrorCode::INVALID_PARAMS => {
             ErrorCode::InvalidArguments
@@ -953,44 +953,8 @@ impl Drop for CancelOnDrop {
     }
 }
 
-/// Sends one `tools/call` and renders the answer as text under an outer
-/// `deadline`, so dropping or timing out triggers [`CancelOnDrop`] in the
-/// background without blocking on `rmcp`'s serial control POST queue.
-async fn send(
-    peer: Peer<RoleClient>,
-    name: String,
-    arguments: JsonObject,
-    format: Format,
-    runtime: Handle,
-    deadline: Duration,
-) -> Result<String, Error> {
-    let request = ClientRequest::CallToolRequest(CallToolRequest::new(
-        CallToolRequestParams::new(name).with_arguments(arguments),
-    ));
-    let call = async {
-        let handle = peer
-            .send_cancellable_request(request, PeerRequestOptions::no_options())
-            .await
-            .map_err(|e| make_service_error(&e))?;
-        let mut guard = CancelOnDrop {
-            armed: Some((handle.peer.clone(), handle.id.clone())),
-            runtime,
-        };
-        let response = handle.await_response().await;
-        guard.armed = None;
-        output(response, format)
-    };
-    match tokio::time::timeout(deadline, call).await {
-        Ok(outcome) => outcome,
-        Err(_) => Err(make_service_error(&ServiceError::Timeout {
-            timeout: deadline,
-        })),
-    }
-}
-
-/// Calls the tool `name` through `peer` with `arguments`, on `runtime`.
-/// Dropping the returned future aborts the call and tells the server to
-/// drop the request.
+/// A dropped or timed-out call requests cancellation without blocking on
+/// the control queue. The typed RMCP read methods cancel on drop themselves.
 pub(crate) async fn call(
     runtime: &Handle,
     peer: Peer<RoleClient>,
@@ -998,14 +962,39 @@ pub(crate) async fn call(
     arguments: JsonObject,
     format: Format,
 ) -> Result<String, Error> {
-    let mut task = AbortOnDrop(runtime.spawn(send(
-        peer,
-        name,
-        arguments,
-        format,
-        runtime.clone(),
-        CALL_DEADLINE,
-    )));
+    let request = ClientRequest::CallToolRequest(CallToolRequest::new(
+        CallToolRequestParams::new(name).with_arguments(arguments),
+    ));
+    execute(runtime, async move {
+        let handle = peer
+            .send_cancellable_request(request, PeerRequestOptions::no_options())
+            .await
+            .map_err(|e| make_service_error(&e))?;
+        let mut guard = CancelOnDrop {
+            armed: Some((handle.peer.clone(), handle.id.clone())),
+            runtime: Handle::current(),
+        };
+        let response = handle.await_response().await;
+        guard.armed = None;
+        output(response, format)
+    })
+    .await
+}
+
+/// One deadline per Lua operation, including all pages of a listing.
+pub(super) async fn execute(
+    runtime: &Handle,
+    operation: impl Future<Output = Result<String, Error>> + Send + 'static,
+) -> Result<String, Error> {
+    let mut task = AbortOnDrop(runtime.spawn(async move {
+        tokio::time::timeout(CALL_DEADLINE, operation)
+            .await
+            .unwrap_or_else(|_| {
+                Err(make_service_error(&ServiceError::Timeout {
+                    timeout: CALL_DEADLINE,
+                }))
+            })
+    }));
     match (&mut task.0).await {
         Ok(outcome) => outcome,
         Err(_) => Err(Error::new(

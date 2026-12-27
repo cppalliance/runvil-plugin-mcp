@@ -74,6 +74,29 @@ This reads the current connection's handshake or discovery instructions without 
 
 The `mcp:` methods inspect the run or choose offers. Use `tools.call` for recorded operations, including the script-only helpers. These stay private to Lua even when you offer the whole Pack. Check `tools.get` for helper availability with older recordings or full catalogs.
 
+## Browse and read resources from Lua
+
+Check `mcp:server("docs").capabilities.resources` on an available server before browsing. Listing fetches metadata, not bodies. This example chooses a small Markdown document and returns its first text part:
+
+```lua
+local docs = tools.call("mcp/resources", { server = "docs" })
+for _, doc in ipairs(docs) do
+    if doc.mime_type == "text/markdown" and doc.size and doc.size <= 8192 then
+        local parts = tools.call("mcp/read_resource", { server = "docs", uri = doc.uri })
+        for _, part in ipairs(parts) do
+            if part.text then return part.text end
+        end
+    end
+end
+return "No small Markdown document with a known size"
+```
+
+- `mcp/resources` returns a list of `{ name, uri }` records. Optional fields are `title`, `description`, `mime_type`, `size` in bytes and `annotations` with `audience`, `priority` or `last_modified`. An absent size is unknown, not zero.
+- `mcp/resource_templates` takes the same `server` argument. Its records use `uri_template` instead of `uri` and omit `size`. Supply a concrete URI to read, not the template.
+- `mcp/read_resource` sends `uri` to the named MCP server. It returns all parts in order. Each has `uri`, optional `mime_type`, and either `text` or a Base64 `blob`. A size preview is a hint. MCP reads the whole resource, even if Lua keeps only one part.
+
+The plugin follows listing cursors for you. Empty lists are valid. Repeated cursors, more than 64 pages, more than 4,096 entries or a result over 16 MiB raise a tool error instead of returning a partial answer. The 5 minute deadline covers the whole operation. Resource sizes are optional and MCP has no standard range reads, so Lua decides what to fetch and how much to share with a model.
+
 ## Results and errors
 
 Calling a remote tool directly returns a string. The client joins text blocks and embedded text resources with blank lines. A resource link becomes a URI label. Images, audio and binary resources become placeholders. If the server sends an empty content list, the client returns `structuredContent` as JSON text when present, otherwise an empty string. When both are present, content blocks take precedence.

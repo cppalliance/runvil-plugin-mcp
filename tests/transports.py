@@ -14,6 +14,7 @@ import unittest
 
 MODERN = "2026-07-28"
 LEGACY = "2025-11-25"
+SCRIPT_HELPERS = ("structured", "instructions", "resources", "resource_templates", "read_resource")
 
 
 def reply(request, transport, lifecycle="modern"):
@@ -62,11 +63,32 @@ def reply(request, transport, lifecycle="modern"):
         result = {"content": [{"type": "text", "text": f"hello from {transport}"}]}
         if request["params"]["name"] == "greet":
             result["structuredContent"] = {"transport": transport, "arguments": request["params"]["arguments"]}
+    elif method == "resources/list":
+        if request.get("params", {}).get("cursor") == "docs-page-2":
+            result = {"resources": [{
+                "uri": "docs://intro", "name": "intro", "mimeType": "text/markdown",
+                "size": 42, "annotations": {"priority": 0.5}, "_meta": {"private": True},
+            }]}
+        else:
+            result = {"resources": [{
+                "uri": "docs://big", "name": "big", "mimeType": "text/markdown",
+            }], "nextCursor": "docs-page-2"}
+    elif method == "resources/templates/list":
+        result = {"resourceTemplates": [{
+            "name": "chapters", "uriTemplate": "docs://{chapter}", "title": "Chapters",
+            "description": "All chapters", "mimeType": "text/markdown",
+        }]}
+    elif method == "resources/read":
+        uri = request["params"]["uri"]
+        result = {"contents": [
+            {"uri": uri, "mimeType": "image/png", "blob": "YWJj", "_meta": {"private": True}},
+            {"uri": uri, "mimeType": "text/markdown", "text": f"Guide via {transport}"},
+        ]}
     else:
         result = {}
     if lifecycle == "modern":
         result["resultType"] = "complete"
-        if method == "tools/list":
+        if method in ("tools/list", "resources/list", "resources/templates/list", "resources/read"):
             result.update(ttlMs=0, cacheScope="private")
     return {"jsonrpc": "2.0", "id": request["id"], "result": result}
 
@@ -152,6 +174,8 @@ class Handler(BaseHTTPRequestHandler):
         if request["method"] in ("server/discover", "initialize") and "result" in response:
             if self.server.capabilities is not None:
                 response["result"]["capabilities"] = self.server.capabilities
+        if request["method"] == "resources/list" and self.server.repeat_cursor:
+            response["result"]["nextCursor"] = "docs-page-2"
         if self.server.legacy_version:
             if request["method"] == "initialize":
                 self.server.offered_versions.append(request["params"]["protocolVersion"])
@@ -178,6 +202,7 @@ def http_server(lifecycle="modern"):
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.lifecycle = lifecycle
         server.capabilities = None
+        server.repeat_cursor = False
         server.methods = []
         server.requests = []
         server.mcp_headers = []
@@ -365,6 +390,52 @@ assert(not pcall(tools.call, "mcp/instructions", {server="demo"}))
         self.config.unlink()
         self.assertIn("fixture-private-instructions", self.invoke("replay", "1", *args, "--offline"))
 
+    def test_resource_example_selects_a_known_size_and_replays(self):
+        self.script("""\
+local templates = tools.call("mcp/resource_templates", {server="docs"})
+assert(#templates == 1 and templates[1].uri_template == "docs://{chapter}")
+assert(templates[1].mime_type == "text/markdown" and templates[1].size == nil)
+""" + self.example('"mcp/resources"'))
+        args = ["--workspace", "prompts", "--plugin", LIB, "--journal", "docs.db"]
+        with http_server() as server:
+            self.docs_only(server, {"resources": {}})
+            self.assertIn("Guide via http", self.invoke("client.md", *args))
+            self.assertEqual(server.methods, ["server/discover", "resources/templates/list",
+                                              "resources/list", "resources/list", "resources/read"])
+            self.assertEqual(server.requests[-1]["params"]["uri"], "docs://intro")
+            self.assertEqual(server.mcp_headers[-1]["mcp-name"], "docs://intro")
+        self.config.unlink()
+        self.assertIn("Guide via http", self.invoke("replay", "1", *args, "--offline"))
+
+    def test_stdio_resource_parts_keep_binary_and_omit_private_metadata(self):
+        self.script("""\
+local docs = tools.call("mcp/resources", { server = "demo" })
+assert(#docs == 2 and docs[1].size == nil and docs[2].size == 42)
+assert(docs[2]._meta == nil and docs[2].annotations.priority == 0.5)
+local parts = tools.call("mcp/read_resource", {server = "demo", uri = docs[2].uri})
+assert(#parts == 2 and parts[1].blob == "YWJj" and parts[1].mime_type == "image/png")
+assert(parts[1]._meta == nil and parts[1].text == nil and parts[2].blob == nil)
+assert(parts[2].uri == docs[2].uri and parts[2].mime_type == "text/markdown")
+return parts[2].text
+""")
+        with http_server() as server:
+            self.configure(server)
+            answer = self.invoke("--workspace", "prompts", "client.md", "--plugin", LIB)
+            self.assertIn("Guide via stdio", answer)
+
+    def test_resource_errors_do_not_return_partial_lists_or_send_unavailable_reads(self):
+        self.script("""\
+assert(not pcall(tools.call, "mcp/read_resource", {server="demo",uri="docs://intro"}))
+assert(not pcall(tools.call, "mcp/read_resource", {server="docs",uri=""}))
+return tools.call("mcp/resources", {server="docs"})
+""")
+        with http_server() as server:
+            server.repeat_cursor = True
+            self.docs_only(server, {"resources": {}})
+            error = self.invoke("--workspace", "prompts", "client.md", "--plugin", LIB, success=False)
+            self.assertIn("repeated MCP listing cursor", error)
+            self.assertEqual(server.methods, ["server/discover", "resources/list", "resources/list"])
+
     def test_dynamic_help_comes_from_the_exported_plugin(self):
         with http_server() as server:
             self.configure(server)
@@ -374,7 +445,7 @@ assert(not pcall(tools.call, "mcp/instructions", {server="demo"}))
         for topic in (
             "mcp:servers()", "mcp:server(name)", "mcp:tools(server)", "mcp:tool(server, name)",
             "mcp:describe(server, name)", "input_schema", "output_schema",
-            "mcp/instructions",
+            *(f"mcp/{name}" for name in SCRIPT_HELPERS),
             "mcp:offer(", "mcp:offer_dynamic(", "mcp/structured", "structuredContent", "isError",
             "RUNVIL_MCP_CONFIG", "mcpResolvedServers", "runvil.toml", "mcpDeferred",
             MODERN, LEGACY, "2024-11-05", "2 minutes", "5 minutes", "8 MiB",
@@ -480,12 +551,12 @@ return result.text .. plain.text
         self.assertIn("hello from httphello from stdio", replay)
         self.assertEqual((self.root / "starts.txt").read_text(), "start\n")
 
-    def test_whole_pack_discovery_excludes_the_structured_helper(self):
+    def test_whole_pack_discovery_excludes_script_helpers(self):
         self.exercise_offers(PROMPT.split("return tools.call")[0], "--plugin", LIB, list_all=True)
 
-    def test_static_offer_excludes_the_structured_helper(self):
-        self.exercise_offers(PROMPT.split("return tools.call")[0] + 'tools.offer("mcp/structured")\n',
-                             "--plugin", LIB)
+    def test_static_offer_excludes_script_helpers(self):
+        offers = "".join(f'tools.offer("mcp/{name}")\n' for name in SCRIPT_HELPERS)
+        self.exercise_offers(PROMPT.split("return tools.call")[0] + offers, "--plugin", LIB)
 
     def test_grouped_offers_resolve_every_name_before_promotion(self):
         prompt = PROMPT.split("tools.offer_dynamic")[0] + """\
@@ -517,8 +588,8 @@ return messages[#messages].content
             if list_all:
                 listing = json.dumps(server.rounds[2]["input"])
                 self.assertIn("mcp_demo__other", listing)
-                self.assertNotIn("mcp_structured", listing)
-                self.assertNotIn("mcp_instructions", listing)
+                for name in SCRIPT_HELPERS:
+                    self.assertNotIn(f"mcp_{name}", listing)
             for request in server.rounds:
                 names = [tool["name"] for tool in request["tools"]]
                 self.assertCountEqual(names, [

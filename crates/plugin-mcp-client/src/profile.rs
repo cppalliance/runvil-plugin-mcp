@@ -1,7 +1,7 @@
 //! Public facts that a Lua script may inspect and a journal may retain.
 //! Do not serialize the peer, its instructions, raw metadata or connection settings.
 
-use rmcp::model::{ProtocolVersion, ServerPeerInfo};
+use rmcp::model::{ProtocolVersion, ServerCapabilities, ServerPeerInfo};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
@@ -13,17 +13,29 @@ pub(super) struct Profile {
     #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<String>,
     tool_count: usize,
-    capabilities: Capabilities,
+    pub(super) capabilities: Capabilities,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Capabilities {
+pub(super) struct Capabilities {
     tools: bool,
     list_changed: bool,
-    resources: bool,
-    prompts: bool,
-    completions: bool,
+    pub(super) resources: bool,
+    pub(super) prompts: bool,
+    pub(super) completions: bool,
+}
+
+impl From<&ServerCapabilities> for Capabilities {
+    fn from(caps: &ServerCapabilities) -> Self {
+        Self {
+            tools: caps.tools.is_some(),
+            list_changed: caps.tools.as_ref().and_then(|t| t.list_changed) == Some(true),
+            resources: caps.resources.is_some(),
+            prompts: caps.prompts.is_some(),
+            completions: caps.completions.is_some(),
+        }
+    }
 }
 
 fn label(value: &str) -> bool {
@@ -33,7 +45,6 @@ fn label(value: &str) -> bool {
 impl Profile {
     pub(super) fn new(info: &ServerPeerInfo, tool_count: usize) -> Self {
         let implementation = info.server_info.as_ref();
-        let caps = &info.capabilities;
         Self {
             protocol_version: info.protocol_version.clone(),
             name: implementation
@@ -45,13 +56,7 @@ impl Profile {
                 .filter(|s| label(s))
                 .cloned(),
             tool_count,
-            capabilities: Capabilities {
-                tools: caps.tools.is_some(),
-                list_changed: caps.tools.as_ref().and_then(|t| t.list_changed) == Some(true),
-                resources: caps.resources.is_some(),
-                prompts: caps.prompts.is_some(),
-                completions: caps.completions.is_some(),
-            },
+            capabilities: Capabilities::from(&info.capabilities),
         }
     }
 
