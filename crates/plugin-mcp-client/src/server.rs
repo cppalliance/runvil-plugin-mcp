@@ -562,9 +562,27 @@ async fn list_ready(
     let mut budget = ListingBudget::default();
     // A notification during pagination must also invalidate this generation.
     let mut generation = session.changes.load(Ordering::Acquire);
-    let modern = peer
+    let info = peer
         .peer_info()
-        .is_some_and(|p| !p.protocol_version.has_initialize());
+        .ok_or("MCP server did not provide a protocol version")?;
+    let modern = !info.protocol_version.has_initialize();
+    // A documents or prompts server need not implement tools/list. Continue
+    // probing older peers that report an entirely empty capabilities object.
+    let caps = &info.capabilities;
+    if caps.tools.is_none()
+        && (caps.resources.is_some() || caps.prompts.is_some() || caps.completions.is_some())
+    {
+        return Ok(Ready {
+            catalog,
+            peer: peer.clone(),
+            session,
+            refresh: Arc::default(),
+            generation,
+            expires: None,
+            single_use: false,
+            used: AtomicBool::new(false),
+        });
+    }
     let mut expires: Option<Instant> = None;
     let mut single_use = false;
     for _ in 0..MAX_TOOL_PAGES {

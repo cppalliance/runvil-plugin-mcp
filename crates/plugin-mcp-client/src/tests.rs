@@ -126,6 +126,41 @@ fn server_profiles_preserve_old_recordings_and_match_recorded_routes() {
 }
 
 #[test]
+fn zero_tool_targets_are_bound_to_permissions_and_exact_script_helpers() {
+    let plugin = Mcp::load().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let restore = |settings, metadata: Value, tools: Vec<ToolInfo>| {
+        let pack = catalog_for(&plugin, settings);
+        runtime.block_on(
+            pack.prepare(Preparation::Restore { tools, metadata })
+                .unwrap(),
+        )
+    };
+    let rows = json!({
+        (TARGETS):{"docs":"b".repeat(64)},
+        (PROFILES):{"docs":{
+            "protocol_version":"2026-07-28","tool_count":0,
+            "capabilities":{"tools":false,"list_changed":false,"resources":true,
+                            "prompts":false,"completions":false}
+        }}
+    });
+    let helpers = script::definitions();
+    assert_eq!(restore("{}", rows.clone(), helpers.clone()).unwrap(), rows);
+    assert!(restore(r#"{"servers":[]}"#, rows.clone(), helpers.clone()).is_err());
+    let mut bad = rows.clone();
+    bad[TARGETS]["docs"] = json!("bad");
+    assert!(restore("{}", bad, helpers.clone()).is_err());
+    let mut forged = helpers.clone();
+    forged[0].wire_name = Some("advertised".into());
+    assert!(restore("{}", rows.clone(), forged).is_err());
+    let mut doubled = helpers.clone();
+    doubled.push(helpers[0].clone());
+    assert!(restore("{}", rows, doubled).is_err());
+}
+
+#[test]
 fn restoration_checks_server_identity_and_both_catalog_budgets() {
     let plugin = Mcp::load().unwrap();
     let access = Access {
@@ -334,18 +369,24 @@ async fn expired_pages_refresh_once_for_concurrent_runs_without_mutating_old_too
             reply_once(&listener, "tools/list", page("old", 0)).await;
         };
         let (old, ()) = tokio::join!(prepare(), initial);
-        let names = |pack: &dyn Pack| pack.tools().into_iter().map(|t| t.name).collect::<Vec<_>>();
-        assert_eq!(names(&*old), ["demo__first", "demo__old", "structured"]);
+        let names = |pack: &dyn Pack| {
+            pack.tools()
+                .into_iter()
+                .filter(|t| t.name.starts_with("demo__"))
+                .map(|t| t.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&*old), ["demo__first", "demo__old"]);
         let (a, b, ()) = tokio::join!(
             prepare(),
             prepare(),
             reply_once(&listener, "tools/list", page("new", 60_000))
         );
         // RMCP reuses the still-fresh first page and requests only page two.
-        assert_eq!(names(&*a), ["demo__first", "demo__new", "structured"]);
+        assert_eq!(names(&*a), ["demo__first", "demo__new"]);
         assert_eq!(names(&*b), names(&*a));
         assert_eq!(names(&*prepare().await), names(&*a));
-        assert_eq!(names(&*old), ["demo__first", "demo__old", "structured"]);
+        assert_eq!(names(&*old), ["demo__first", "demo__old"]);
     })
     .await
     .unwrap();

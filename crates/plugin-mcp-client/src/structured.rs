@@ -41,7 +41,7 @@ pub(super) fn resolve<'a>(
     caller: Caller,
     args: &str,
 ) -> Result<(&'a Route, JsonObject), ToolError> {
-    if !matches!(caller, Caller::Script) || snapshot.structured.is_none() {
+    if !matches!(caller, Caller::Script) || !snapshot.has_helper(NAME) {
         return Err(ToolError::new(
             ToolErrorKind::Backend,
             "structured MCP calls require Lua",
@@ -78,7 +78,7 @@ mod tests {
                 ToolInfo::new("greet", "Greet", json!({})),
             )
             .unwrap();
-        catalog.add_structured().unwrap();
+        catalog.add_helpers(None).unwrap();
         let valid = r#"{"server":"demo","tool":"greet"}"#;
         assert!(resolve(&catalog, Caller::Model, valid).is_err());
         assert!(

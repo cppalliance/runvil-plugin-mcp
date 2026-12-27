@@ -144,7 +144,13 @@ fn servers<'a>(lua: &LuaPrelude<'a>, index: &Index, args: &[LuaValue<'a>]) -> Re
     if args.len() != 1 {
         return Err(LuaError::new("expected mcp:servers()"));
     }
-    let names: BTreeSet<_> = index.routes()?.values().map(|r| &r.namespace).collect();
+    let catalog = index.catalog()?;
+    // Include route-only journals as well as peers that publish zero tools.
+    let names: BTreeSet<_> = catalog
+        .profiles
+        .keys()
+        .chain(catalog.routes.values().map(|r| &r.namespace))
+        .collect();
     lua.return_values(&[lua.from_json("mcp:servers", &serde_json::json!(names).to_string())?])
 }
 

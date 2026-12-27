@@ -3,13 +3,16 @@
 mod entry;
 mod prelude;
 mod profile;
+mod script;
 mod server;
 mod structured;
 
 use profile::Profile;
+use rmcp::service::{Peer, RoleClient};
 use runvil_plugin_sdk::{
-    BoxFuture, LuaError, LuaPrelude, LuaValue, Pack, PackInfo, Plugin, PluginHost, PluginRun,
-    Preparation, Refusal, RenderContext, ToolCall, ToolError, ToolErrorKind, ToolInfo, ToolOutput,
+    BoxFuture, Caller, LuaError, LuaPrelude, LuaValue, Pack, PackInfo, Plugin, PluginHost,
+    PluginRun, Preparation, Refusal, RenderContext, ToolCall, ToolError, ToolErrorKind, ToolInfo,
+    ToolOutput,
 };
 use serde_json::{Value, json};
 use server::{Server, State};
@@ -260,6 +263,8 @@ struct Route {
 type Routes = BTreeMap<String, Route>;
 // A local tool ID cannot contain '$'. Older journals consist only of route rows.
 const PROFILES: &str = "$servers.v1";
+// A server can publish resources or prompts without contributing a tool route.
+const TARGETS: &str = "$targets.v1";
 struct Catalog {
     access: Access,
     snapshot: Arc<OnceLock<RunCatalog>>,
@@ -273,7 +278,8 @@ fn invalid() -> Refusal {
 struct RunCatalog {
     routes: Routes,
     profiles: BTreeMap<String, Profile>,
-    structured: Option<ToolInfo>,
+    targets: BTreeMap<String, String>,
+    helpers: Vec<ToolInfo>,
     bytes: usize,
 }
 
@@ -284,14 +290,39 @@ impl RunCatalog {
             .filter(|r| r.namespace == server && r.name == name)
     }
 
-    // Keep every previously valid catalog usable, including a full one.
-    fn add_structured(&mut self) -> Result<(), Refusal> {
-        if self.routes.is_empty() || self.routes.len() >= MAX_RUN_TOOLS {
-            return Ok(());
+    fn has_helper(&self, name: &str) -> bool {
+        self.helpers.iter().any(|helper| helper.name == name)
+    }
+
+    // Remote tools take priority at the catalog limits. Restore only the
+    // exact helper definitions present in the recorded tool list.
+    fn add_helpers(&mut self, recorded: Option<Vec<ToolInfo>>) -> Result<(), Refusal> {
+        let mut definitions = Vec::new();
+        if !self.routes.is_empty() {
+            definitions.push(structured::definition());
         }
-        let helper = structured::definition();
-        if self.bytes + serde_json::to_vec(&helper).map_err(|_| invalid())?.len() <= MAX_RUN_BYTES {
-            self.structured = Some(helper);
+        if !self.targets.is_empty() {
+            definitions.extend(script::definitions());
+        }
+        for definition in definitions {
+            if recorded
+                .as_ref()
+                .is_some_and(|tools| !tools.contains(&definition))
+            {
+                continue;
+            }
+            let size = serde_json::to_vec(&definition)
+                .map_err(|_| invalid())?
+                .len();
+            if self.routes.len() + self.helpers.len() < MAX_RUN_TOOLS
+                && self.bytes + size <= MAX_RUN_BYTES
+            {
+                self.bytes += size;
+                self.helpers.push(definition);
+            }
+        }
+        if recorded.is_some_and(|tools| tools.len() != self.helpers.len()) {
+            return Err(invalid());
         }
         Ok(())
     }
@@ -304,6 +335,9 @@ impl RunCatalog {
             .collect();
         if !self.profiles.is_empty() {
             rows.insert(PROFILES.into(), json!(self.profiles));
+        }
+        if !self.targets.is_empty() {
+            rows.insert(TARGETS.into(), json!(self.targets));
         }
         let metadata = Value::Object(rows);
         if serde_json::to_vec(&metadata).map_err(|_| invalid())?.len() > MAX_RUN_BYTES {
@@ -388,12 +422,13 @@ impl Access {
                 State::Starting | State::Ready(_) => continue,
             };
             ready.mark_used();
-            if !ready.catalog.is_empty() {
-                let info = ready.peer.peer_info().ok_or_else(invalid)?;
-                catalog
-                    .profiles
-                    .insert(namespace.clone(), Profile::new(&info, ready.catalog.len()));
-            }
+            let info = ready.peer.peer_info().ok_or_else(invalid)?;
+            catalog
+                .profiles
+                .insert(namespace.clone(), Profile::new(&info, ready.catalog.len()));
+            catalog
+                .targets
+                .insert(namespace.clone(), server.identity.clone());
             for original in ready.catalog.values() {
                 catalog.insert(namespace, &server.identity, (**original).clone())?;
             }
@@ -401,21 +436,42 @@ impl Access {
         if required && !failed.is_empty() && failed.len() == self.allowed.len() {
             return Err(Refusal::new(failed.join(", ")));
         }
-        catalog.add_structured()?;
+        catalog.add_helpers(None)?;
         Ok(catalog)
     }
 
-    fn restore(&self, mut tools: Vec<ToolInfo>, metadata: &Value) -> Result<RunCatalog, Refusal> {
+    fn restore(&self, tools: Vec<ToolInfo>, metadata: &Value) -> Result<RunCatalog, Refusal> {
         let mut catalog = RunCatalog::default();
         let mut listings = BTreeMap::new();
         let profiles = metadata.get(PROFILES);
-        let helper = tools
-            .iter()
-            .position(|t| t.name == structured::NAME)
-            .map(|i| tools.remove(i));
-        if tools.len() > MAX_RUN_TOOLS
-            || metadata.as_object().ok_or_else(invalid)?.len()
-                != tools.len() + usize::from(profiles.is_some())
+        if tools.len() > MAX_RUN_TOOLS {
+            return Err(invalid());
+        }
+        if let Some(targets) = metadata.get(TARGETS) {
+            let targets = targets.as_object().ok_or_else(invalid)?;
+            if profiles.is_none() || targets.is_empty() || targets.len() > MAX_SERVERS {
+                return Err(invalid());
+            }
+            let mut identities = BTreeSet::new();
+            for (namespace, value) in targets {
+                let identity = value.as_str().ok_or_else(invalid)?;
+                self.validate_target(namespace, identity)?;
+                if !identities.insert(identity) {
+                    return Err(invalid());
+                }
+                catalog
+                    .targets
+                    .insert(namespace.clone(), identity.to_owned());
+                listings.insert(namespace, (identity, server::ListingBudget::default()));
+            }
+        }
+        let (helpers, tools): (Vec<_>, Vec<_>) = tools
+            .into_iter()
+            .partition(|t| t.name == structured::NAME || script::is_helper(&t.name));
+        if metadata.as_object().ok_or_else(invalid)?.len()
+            != tools.len()
+                + usize::from(profiles.is_some())
+                + usize::from(!catalog.targets.is_empty())
         {
             return Err(invalid());
         }
@@ -430,11 +486,8 @@ impl Access {
             else {
                 return Err(invalid());
             };
-            if namespace.is_empty()
-                || namespace.len() > 256
-                || namespace.chars().any(char::is_control)
-                || identity.len() != 64
-                || !identity.bytes().all(|byte| byte.is_ascii_hexdigit())
+            self.validate_target(namespace, identity)?;
+            if (!catalog.targets.is_empty() && !catalog.targets.contains_key(namespace))
                 || tool.survives_stop
                 || tool.structured_output
                 || tool.observe_replay
@@ -442,15 +495,14 @@ impl Access {
                 || tool.model_only_call
                 || tool.changes_files
                 || tool.wire_name.is_some()
-                || (!self.inherit_offline && !self.allowed.contains(namespace))
                 || tool.pack.is_some()
             {
                 return Err(invalid());
             }
             let (expected, budget) = listings
                 .entry(namespace)
-                .or_insert_with(|| (identity, server::ListingBudget::default()));
-            if *expected != identity {
+                .or_insert_with(|| (identity.as_str(), server::ListingBudget::default()));
+            if *expected != identity.as_str() {
                 return Err(invalid());
             }
             // Measure the original listing before replacing long names with local IDs.
@@ -480,15 +532,60 @@ impl Access {
                 catalog.profiles.insert(namespace.clone(), profile);
             }
         }
-        // Restore the exact tool set. Older journals predate the script helper.
-        if helper.is_some() {
-            catalog.add_structured()?;
-            if helper != catalog.structured {
-                return Err(invalid());
-            }
-        }
+        catalog.add_helpers(Some(helpers))?;
         Ok(catalog)
     }
+
+    fn validate_target(&self, namespace: &str, identity: &str) -> Result<(), Refusal> {
+        if namespace.is_empty()
+            || namespace.len() > 256
+            || namespace.chars().any(char::is_control)
+            || identity.len() != 64
+            || !identity.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || (!self.inherit_offline && !self.allowed.contains(namespace))
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    async fn peer(
+        &self,
+        namespace: &str,
+        identity: &str,
+        check: impl FnOnce(&server::Ready) -> bool,
+    ) -> Result<Peer<RoleClient>, ToolError> {
+        let server = self
+            .servers
+            .connections
+            .get(namespace)
+            .ok_or_else(unavailable)?;
+        if !self.allowed.contains(namespace) || server.identity != identity {
+            return Err(unavailable());
+        }
+        let mut rx = server.state.clone();
+        if matches!(*rx.borrow(), State::Starting) {
+            server.start.notify_one();
+        }
+        let state = rx
+            .wait_for(|state| !state.pending())
+            .await
+            .map_err(|_| unavailable())?;
+        let State::Ready(ready) = &*state else {
+            return Err(unavailable());
+        };
+        if !check(ready) {
+            return Err(unavailable());
+        }
+        Ok(ready.peer.clone())
+    }
+}
+
+fn unavailable() -> ToolError {
+    ToolError::new(
+        ToolErrorKind::Transport,
+        "MCP server or tool changed. Start a new run.",
+    )
 }
 
 impl Pack for Catalog {
@@ -518,12 +615,7 @@ impl Pack for Catalog {
         self.snapshot
             .get()
             .into_iter()
-            .flat_map(|s| {
-                s.routes
-                    .values()
-                    .map(|r| &r.tool)
-                    .chain(s.structured.iter())
-            })
+            .flat_map(|s| s.routes.values().map(|r| &r.tool).chain(s.helpers.iter()))
             .cloned()
             .collect()
     }
@@ -532,8 +624,9 @@ impl Pack for Catalog {
         _: &RenderContext<'_>,
         mut offered: Vec<ToolInfo>,
     ) -> Result<Vec<ToolInfo>, Refusal> {
-        // Whole-Pack offers must never expose a second path to remote tools.
-        offered.retain(|tool| tool.name != structured::NAME);
+        // Only remote tool routes are eligible, even in whole-Pack offers.
+        let snapshot = self.snapshot.get().ok_or_else(invalid)?;
+        offered.retain(|tool| snapshot.routes.contains_key(&tool.name));
         Ok(offered)
     }
     fn open<'a>(&self, lua: &LuaPrelude<'a>, env: LuaValue<'a>, id: &str) -> Result<(), LuaError> {
@@ -541,13 +634,18 @@ impl Pack for Catalog {
     }
     fn call<'a>(&'a self, call: ToolCall<'a>) -> BoxFuture<'a, Result<ToolOutput, ToolError>> {
         Box::pin(async move {
-            let unavailable = || {
-                ToolError::new(
-                    ToolErrorKind::Transport,
-                    "MCP server or tool changed. Start a new run.",
-                )
-            };
             let snapshot = self.snapshot.get().ok_or_else(unavailable)?;
+            if script::is_helper(call.tool()) {
+                if !matches!(call.caller(), Caller::Script) || !snapshot.has_helper(call.tool()) {
+                    return Err(ToolError::new(
+                        ToolErrorKind::Backend,
+                        "this MCP operation requires Lua",
+                    ));
+                }
+                return script::call(&self.access, snapshot, call.tool(), call.arguments())
+                    .await
+                    .map(ToolOutput::untrusted);
+            }
             let (route, args, format) = if call.tool() == structured::NAME {
                 let (route, args) = structured::resolve(snapshot, call.caller(), call.arguments())?;
                 (route, args, server::Format::Structured)
@@ -561,34 +659,15 @@ impl Pack for Catalog {
                 })?;
                 (route, args, server::Format::Text)
             };
-            let server = self
+            let peer = self
                 .access
-                .servers
-                .connections
-                .get(&route.namespace)
-                .ok_or_else(unavailable)?;
-            if !self.access.allowed.contains(&route.namespace) || server.identity != route.identity
-            {
-                return Err(unavailable());
-            }
-            let peer = {
-                let mut rx = server.state.clone();
-                if matches!(*rx.borrow(), State::Starting) {
-                    server.start.notify_one();
-                }
-                let state = rx
-                    .wait_for(|state| !state.pending())
-                    .await
-                    .map_err(|_| unavailable())?;
-                let State::Ready(ready) = &*state else {
-                    return Err(unavailable());
-                };
-                let info = ready.catalog.get(&route.name).ok_or_else(unavailable)?;
-                if info.input_schema != route.tool.input_schema {
-                    return Err(unavailable());
-                }
-                ready.peer.clone()
-            };
+                .peer(&route.namespace, &route.identity, |ready| {
+                    ready
+                        .catalog
+                        .get(&route.name)
+                        .is_some_and(|info| info.input_schema == route.tool.input_schema)
+                })
+                .await?;
             let runtime = self
                 .access
                 .servers

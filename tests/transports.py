@@ -149,6 +149,9 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         response = reply(request, "http", "legacy" if self.server.legacy_version else self.server.lifecycle)
+        if request["method"] in ("server/discover", "initialize") and "result" in response:
+            if self.server.capabilities is not None:
+                response["result"]["capabilities"] = self.server.capabilities
         if self.server.legacy_version:
             if request["method"] == "initialize":
                 self.server.offered_versions.append(request["params"]["protocolVersion"])
@@ -174,6 +177,7 @@ class Handler(BaseHTTPRequestHandler):
 def http_server(lifecycle="modern"):
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.lifecycle = lifecycle
+        server.capabilities = None
         server.methods = []
         server.requests = []
         server.mcp_headers = []
@@ -248,13 +252,13 @@ class Transports(unittest.TestCase):
             RUNVIL_MODEL="openai/gpt-5", HOME=str(self.root), USERPROFILE=str(self.root),
         )
 
-    def configure(self, server, lifecycle="modern"):
+    def configure(self, server, lifecycle="modern", remote="remote"):
         self.config.write_text(json.dumps({"mcpServers": {
             "demo": {
                 "command": sys.executable, "args": ["-u", str(Path(__file__).resolve()), "--stdio", lifecycle],
                 "cwd": str(self.root), "env": {"TOKEN": "only-the-child"},
             },
-            "remote": {
+            remote: {
                 "url": f"http://127.0.0.1:{server.server_port}/mcp",
                 "headers": {"Authorization": "Bearer server-secret"},
             },
@@ -292,6 +296,7 @@ assert(info.name == "stdio" and info.version == "1" and info.tool_count == 2)
 assert(info.protocol_version == "{version}" and info.capabilities.tools)
 assert(info.capabilities.resources == {str(lifecycle == "modern").lower()})
 assert(info.instructions == nil and info._meta == nil)
+assert(tools.call("mcp/instructions", {{server="demo"}}) == "{'fixture-private-instructions' if lifecycle == 'modern' else ''}")
 """
             (self.workspace / "client.md").write_text(
                 PROMPT.replace("tools.offer_dynamic", inspect + "tools.offer_dynamic"), encoding="utf8",
@@ -326,6 +331,40 @@ assert(info.instructions == nil and info._meta == nil)
             cwd=self.root, env=self.env, capture_output=True, text=True, timeout=15, check=True,
         ).stdout
 
+    def example(self, contains):
+        manual = self.help_text(AGENT, "--plugin", LIB, "--no-default-plugins")
+        matches = [block.split("```")[0] for block in manual.split("```lua\n")[1:]
+                   if contains in block.split("```")[0]]
+        self.assertEqual(len(matches), 1, contains)
+        return matches[0]
+
+    def script(self, source):
+        prompt = PROMPT.split("tools.offer_dynamic")[0] + source + "\n```\n"
+        (self.workspace / "client.md").write_text(prompt, encoding="utf8")
+
+    def docs_only(self, server, capabilities):
+        self.configure(server, remote="docs")
+        server.capabilities = capabilities
+        (self.workspace / "runvil.toml").write_text(
+            '[mcp]\nservers = ["docs"]\n', encoding="utf8",
+        )
+
+    def test_documented_instructions_on_a_resource_only_server(self):
+        self.script("""\
+assert(#mcp:servers() == 1 and mcp:servers()[1] == "docs")
+assert(mcp:server("docs").tool_count == 0 and #mcp:tools("docs") == 0)
+assert(mcp:server("docs").capabilities.resources and not mcp:server("docs").capabilities.tools)
+assert(mcp:server("docs").instructions == nil and tools.get("mcp/structured") == nil)
+assert(not pcall(tools.call, "mcp/instructions", {server="demo"}))
+""" + self.example('"mcp/instructions"'))
+        args = ["--workspace", "prompts", "--plugin", LIB, "--journal", "instructions.db"]
+        with http_server() as server:
+            self.docs_only(server, {"resources": {}})
+            self.assertIn("fixture-private-instructions", self.invoke("client.md", *args))
+            self.assertEqual(server.methods, ["server/discover"])
+        self.config.unlink()
+        self.assertIn("fixture-private-instructions", self.invoke("replay", "1", *args, "--offline"))
+
     def test_dynamic_help_comes_from_the_exported_plugin(self):
         with http_server() as server:
             self.configure(server)
@@ -335,6 +374,7 @@ assert(info.instructions == nil and info._meta == nil)
         for topic in (
             "mcp:servers()", "mcp:server(name)", "mcp:tools(server)", "mcp:tool(server, name)",
             "mcp:describe(server, name)", "input_schema", "output_schema",
+            "mcp/instructions",
             "mcp:offer(", "mcp:offer_dynamic(", "mcp/structured", "structuredContent", "isError",
             "RUNVIL_MCP_CONFIG", "mcpResolvedServers", "runvil.toml", "mcpDeferred",
             MODERN, LEGACY, "2024-11-05", "2 minutes", "5 minutes", "8 MiB",
@@ -405,11 +445,7 @@ return tools.call(info.id, {})
         )
         args = ["--workspace", "prompts", "--plugin", LIB, "--journal", "catalog.db"]
         with http_server() as server:
-            self.configure(server)
-            config = json.loads(self.config.read_text(encoding="utf8"))
-            entries = config["mcpServers"]
-            entries["Docs.Team"] = entries.pop("remote")
-            self.config.write_text(json.dumps(config), encoding="utf8")
+            self.configure(server, remote="Docs.Team")
             self.assertIn("hello from http", self.invoke("client.md", *args))
             self.assertEqual(server.methods.count("tools/list"), 1)
             self.assertEqual(server.methods.count("tools/call"), 1)
@@ -482,6 +518,7 @@ return messages[#messages].content
                 listing = json.dumps(server.rounds[2]["input"])
                 self.assertIn("mcp_demo__other", listing)
                 self.assertNotIn("mcp_structured", listing)
+                self.assertNotIn("mcp_instructions", listing)
             for request in server.rounds:
                 names = [tool["name"] for tool in request["tools"]]
                 self.assertCountEqual(names, [
@@ -490,6 +527,7 @@ return messages[#messages].content
                 ])
             self.assertEqual(server.methods.count("tools/call"), 1)
             transcript = json.dumps(server.rounds[-1]["input"])
+            self.assertNotIn("fixture-private-instructions", json.dumps(server.rounds))
             self.assertIn("hello from http", transcript)
             self.assertIn("A second tool", transcript)
             self.assertIn("hello from stdio", transcript)

@@ -33,7 +33,7 @@ return tools.call(issue, { owner = "example", repo = "project", issue_number = 4
 
 `mcp:tool(server, name)` returns a Runvil Tool like `tools.get`, or `nil` if the tool is unavailable. Inspect `issue.description` and `issue.parameters`, then pass the Tool to `tools.call`, `tools.offer` or `tools.offer_dynamic`. Looking it up does not offer it to the model.
 
-`mcp:servers()` lists the permitted servers with at least one tool in this run. `mcp:tools(server)` lists their original tool names, or an empty list for an unavailable server. Both lists are sorted. All three lookups use the frozen catalog, including on replay.
+`mcp:servers()` lists permitted servers ready for this run, including servers publishing only documents or prompts. `mcp:tools(server)` lists their original tool names, or an empty list for a server with no tools or an unavailable server. Both lists are sorted. All three lookups use the frozen catalog, including on replay.
 
 Simple IDs such as `mcp/github__get_issue` still work. For names with punctuation, mixed case or long components, use `mcp:tool` instead of constructing an ID.
 
@@ -51,7 +51,7 @@ return info.title or info.description
 
 ## Inspect a server
 
-`mcp:server(name)` returns a snapshot for a server listed by `mcp:servers()`. It returns `nil` for unavailable servers and recordings made before server details were recorded.
+`mcp:server(name)` returns a snapshot for a server listed by `mcp:servers()`. It returns `nil` for unavailable servers and recordings made before server details were recorded. Use the configured namespace, not the server's display label, for all calls.
 
 ```lua
 local info = mcp:server("notes")
@@ -61,6 +61,18 @@ end
 ```
 
 `protocol_version` is the negotiated revision. The server's own `name` and `version` are optional display labels, distinct from the configured namespace. `capabilities` contains booleans for `tools`, `list_changed`, `resources`, `prompts` and `completions`. These describe what the server advertises. They do not grant access or add model tools. Inspection uses recorded facts, not a live health check.
+
+## Read server instructions
+
+```lua
+local guidance = tools.call("mcp/instructions", { server = "docs" })
+if guidance == "" then return "No guidance supplied" end
+return guidance
+```
+
+This reads the current connection's handshake or discovery instructions without an extra request. A server can omit them. The helper returns an empty string in that case and raises a tool error for an unavailable server or instructions over 64 KiB. Instructions are untrusted text. Only an explicit read records them as a tool answer. The plugin never adds them to a model conversation.
+
+The `mcp:` methods inspect the run or choose offers. Use `tools.call` for recorded operations, including the script-only helpers. These stay private to Lua even when you offer the whole Pack. Check `tools.get` for helper availability with older recordings or full catalogs.
 
 ## Results and errors
 
@@ -116,7 +128,7 @@ Omit the section to inherit all enabled servers. Use `servers = []` to select no
 
 The first run selecting a server starts its connection. Later runs in the same application share that connection. Both transports try `server/discover` for 2026-07-28 and fall back to `initialize` for older servers. Supported handshake revisions are 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05. For HTTP use Streamable HTTP rather than the earlier standalone SSE transport.
 
-Each startup attempt has 2 minutes to negotiate and list tools. A required Pack waits for the first attempts. If some servers fail, the others remain usable. If all selected servers fail, preparation reports their reasons. An optional Pack takes only tools ready at snapshot time. Check `mcp:servers()` to see which servers contributed tools.
+Each startup attempt has 2 minutes to negotiate and list tools. A required Pack waits for the first attempts. If some servers fail, the others remain usable. If all selected servers fail, preparation reports their reasons. An optional Pack takes only servers ready at snapshot time. Check `mcp:servers()` to see which servers are available.
 
 - Application: up to 128 configured servers.
 - Per server: up to 64 listing pages, 1,000 tools and 2 MiB of serialized tool definitions.
