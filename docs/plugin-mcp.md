@@ -97,7 +97,7 @@ return "No small Markdown document with a known size"
 - `mcp/resource_templates` takes the same `server` argument. Its records use `uri_template` instead of `uri` and omit `size`. Supply a concrete URI to read, not the template.
 - `mcp/read_resource` sends `uri` to the named MCP server. It returns all parts in order. Each has `uri`, optional `mime_type`, and either `text` or a Base64 `blob`. A size preview is a hint. MCP reads the whole resource, even if Lua keeps only one part.
 
-The plugin follows listing cursors for you. Empty lists are valid. Repeated cursors, more than 64 pages, a size outside Lua's integer range or an unsupported part fail the whole operation. Both lists and reads allow up to 4,096 items and 16 MiB of encoded results. Use `pcall(tools.call, "mcp/resources", {server="docs"})` to catch a tool error instead of accepting a partial list. The 5 minute dispatch deadline covers all pages together. Waiting for a connection can take additional time.
+The plugin follows listing cursors for you. Empty lists are valid. Repeated cursors, more than 64 pages, a size outside Lua's integer range or an unsupported part fail the whole operation. Both lists and reads allow up to 4,096 items and at most 16 MiB of encoded results. Use `pcall(tools.call, "mcp/resources", {server="docs"})` to catch a tool error instead of accepting a partial list. One dispatch deadline covers all pages together.
 
 Resource sizes are optional and MCP has no standard range reads, so Lua decides what to fetch and how much to share with a model.
 
@@ -175,7 +175,12 @@ In Runvil Agent, use `runvil auth` to manage MCP Servers. Set `RUNVIL_MCP_CONFIG
   "mcpServers": {
     "notes": {
       "url": "https://example.org/mcp",
-      "headers": { "Authorization": "Bearer ${env:NOTES_TOKEN}" }
+      "headers": { "Authorization": "Bearer ${env:NOTES_TOKEN}" },
+      "startupTimeout": 30,
+      "callTimeout": 1200,
+      "maxConcurrentCalls": 4,
+      "queueCapacity": 8,
+      "maxResultBytes": 1048576
     }
   }
 }
@@ -194,11 +199,23 @@ servers = ["notes"]
 
 Omit the section to inherit all enabled servers. Use `servers = []` to select none. A model offer chooses among permitted tools; it cannot grant access to another server.
 
+## Set execution limits per server
+
+These optional integer settings go on a server entry in the JSON file. Embedding Hosts can also pass them in `mcpResolvedServers`. Agent's KeyStore currently supplies the transport settings only. The workspace selects servers; the application controls their limits.
+
+- `startupTimeout`: 1 to 86,400 seconds per startup attempt, catalog refresh or subscription setup. Default 120.
+- `callTimeout`: 1 to 86,400 seconds per dispatched operation. Default 300. Queueing and connection recovery can add waiting time. The Host can stop a run earlier.
+- `maxConcurrentCalls`: 1 to 65,535 active operations shared by all runs using the server, including Lua helpers. Omit it to keep the transport's own concurrency behavior.
+- `queueCapacity`: 0 to 65,535 waiting calls. Requires `maxConcurrentCalls` and defaults to 0. The example admits four active calls and eight waiting calls. A thirteenth call fails as busy before dispatch.
+- `maxResultBytes`: 1 to 16,777,216 bytes. Default 16 MiB. Counts UTF-8 text or the encoded JSON result, not tokens or network traffic. An oversized answer fails the call instead of returning truncated data. The server may already have completed the operation.
+
+Limits apply to live calls. Replay uses the recorded answers. A bad setting makes that server unavailable, with its reason reported if all selected servers fail.
+
 ## Startup, limits and replay
 
 The first run selecting a server starts its connection. Later runs in the same application share that connection. Both transports try `server/discover` for 2026-07-28 and fall back to `initialize` for older servers. Supported handshake revisions are 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05. For HTTP use Streamable HTTP rather than the earlier standalone SSE transport.
 
-Each startup attempt has 2 minutes to negotiate and list tools. A required Pack waits for the first attempts. If some servers fail, the others remain usable. If all selected servers fail, preparation reports their reasons. An optional Pack takes only servers ready at snapshot time. Check `mcp:servers()` to see which servers are available.
+By default each startup attempt has 2 minutes to negotiate and list tools. A required Pack waits for the first attempts. If some servers fail, the others remain usable. If all selected servers fail, preparation reports their reasons. An optional Pack takes only servers ready at snapshot time. Check `mcp:servers()` to see which servers are available.
 
 - Application: up to 128 configured servers.
 - Per server: up to 64 listing pages, 1,000 tools and 2 MiB of serialized tool definitions.
@@ -218,6 +235,6 @@ When replaying after an upgrade, keep the same workspace permissions and plugin 
 
 ## Connection failures
 
-The client allows 5 minutes for a dispatched call. On timeout or cancellation it stops waiting and requests cancellation when possible. Cancellation cannot undo work the server already completed.
+The default deadline is 5 minutes for a dispatched call. On timeout or cancellation the client stops waiting and requests cancellation when possible. Cancellation cannot undo work the server already completed.
 
 If a legacy HTTP session expires, the current call fails. A subsequent call waits for the client to reconnect and check the replacement tool list. The client never resubmits the failed call. A lost response can leave the outcome unknown, so check the remote state before repeating a write.

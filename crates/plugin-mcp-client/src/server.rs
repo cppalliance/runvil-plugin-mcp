@@ -34,12 +34,7 @@ use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
 use crate::entry::Destination;
-
-/// How long a server has to finish the handshake and list its tools.
-pub(crate) const STARTUP_DEADLINE: Duration = Duration::from_mins(2);
-
-/// How long a call may take before it fails as a transport error.
-const CALL_DEADLINE: Duration = Duration::from_mins(5);
+use crate::policy::{Permit, Policy};
 
 /// Maximum `tools/list` pages accepted from one MCP server.
 pub(super) const MAX_LIST_PAGES: usize = 64;
@@ -210,6 +205,7 @@ pub(crate) struct Server {
     pub(crate) start: Arc<tokio::sync::Notify>,
     pub(crate) state: watch::Receiver<State>,
     pub(crate) identity: String,
+    pub(crate) policy: Policy,
     pub(crate) connection: Option<JoinHandle<()>>,
 }
 
@@ -800,8 +796,8 @@ pub(crate) async fn run(
             }
             Ok(Err(reason)) => reason,
             Err(_) => format!(
-                "the MCP server did not finish starting within {} seconds",
-                deadline.as_secs()
+                "the MCP server did not finish starting within {}",
+                seconds(deadline)
             ),
         };
 
@@ -809,6 +805,11 @@ pub(crate) async fn run(
         tokio::time::sleep(retry_delay(failures)).await;
         failures = failures.saturating_add(1);
     }
+}
+
+fn seconds(duration: Duration) -> String {
+    let n = duration.as_secs();
+    format!("{n} second{}", if n == 1 { "" } else { "s" })
 }
 
 /// Says what went wrong from the error's kind alone. rmcp's own `Display`
@@ -859,10 +860,9 @@ pub(super) fn make_service_error(error: &ServiceError) -> Error {
         _ => ErrorCode::Transport,
     };
     let text = match error {
-        ServiceError::Timeout { timeout } => format!(
-            "the MCP call did not finish within {} seconds",
-            timeout.as_secs()
-        ),
+        ServiceError::Timeout { timeout } => {
+            format!("the MCP call did not finish within {}", seconds(*timeout))
+        }
         other => format!("the MCP call failed: {}", service_cause(other)),
     };
     Error::new(code, text)
@@ -986,60 +986,76 @@ impl Drop for CancelOnDrop {
     }
 }
 
-/// A dropped or timed-out call requests cancellation without blocking on
-/// the control queue. The typed RMCP read methods cancel on drop themselves.
-pub(crate) async fn call(
-    runtime: &Handle,
-    peer: Peer<RoleClient>,
-    name: String,
-    arguments: JsonObject,
-    format: Format,
-) -> Result<String, Error> {
-    let request = ClientRequest::CallToolRequest(CallToolRequest::new(
-        CallToolRequestParams::new(name).with_arguments(arguments),
-    ));
-    execute(runtime, async move {
-        let handle = peer
-            .send_cancellable_request(request, PeerRequestOptions::no_options())
-            .await
-            .map_err(|e| make_service_error(&e))?;
-        let mut guard = CancelOnDrop {
-            armed: Some((handle.peer.clone(), handle.id.clone())),
-            runtime: Handle::current(),
-        };
-        let response = handle.await_response().await;
-        guard.armed = None;
-        output(response, format)
-    })
-    .await
+/// One admitted call bound to the current, validated peer.
+pub(super) struct Dispatch {
+    pub runtime: Handle,
+    pub peer: Peer<RoleClient>,
+    pub permit: Permit,
 }
 
-/// One deadline per Lua operation, including all pages of a listing.
-pub(super) async fn execute(
-    runtime: &Handle,
-    operation: impl Future<Output = Result<String, Error>> + Send + 'static,
-) -> Result<String, Error> {
-    let mut task = AbortOnDrop(runtime.spawn(async move {
-        tokio::time::timeout(CALL_DEADLINE, operation)
-            .await
-            .unwrap_or_else(|_| {
-                Err(make_service_error(&ServiceError::Timeout {
-                    timeout: CALL_DEADLINE,
-                }))
-            })
-    }));
-    match (&mut task.0).await {
-        Ok(outcome) => outcome,
-        Err(_) => Err(Error::new(
-            ErrorCode::Transport,
-            "the MCP call task did not finish",
-        )),
+impl Dispatch {
+    /// A dropped or timed-out call requests cancellation without blocking on
+    /// the control queue. The typed RMCP read methods cancel on drop themselves.
+    pub(super) async fn call(
+        self,
+        name: String,
+        arguments: JsonObject,
+        format: Format,
+    ) -> Result<String, Error> {
+        let request = ClientRequest::CallToolRequest(CallToolRequest::new(
+            CallToolRequestParams::new(name).with_arguments(arguments),
+        ));
+        self.execute(|peer, _| async move {
+            let handle = peer
+                .send_cancellable_request(request, PeerRequestOptions::no_options())
+                .await
+                .map_err(|e| make_service_error(&e))?;
+            let mut guard = CancelOnDrop {
+                armed: Some((handle.peer.clone(), handle.id.clone())),
+                runtime: Handle::current(),
+            };
+            let response = handle.await_response().await;
+            guard.armed = None;
+            output(response, format)
+        })
+        .await
+    }
+
+    /// One deadline per Lua operation, including all pages of a listing.
+    pub(super) async fn execute<F>(
+        self,
+        operation: impl FnOnce(Peer<RoleClient>, usize) -> F,
+    ) -> Result<String, Error>
+    where
+        F: Future<Output = Result<String, Error>> + Send + 'static,
+    {
+        let Self {
+            runtime,
+            peer,
+            permit,
+        } = self;
+        let timeout = permit.deadline;
+        let operation = operation(peer, permit.result_bytes);
+        let mut task = AbortOnDrop(runtime.spawn(async move {
+            match tokio::time::timeout(timeout, operation).await {
+                Ok(result) => permit.finish(result),
+                Err(_) => Err(make_service_error(&ServiceError::Timeout { timeout })),
+            }
+        }));
+        match (&mut task.0).await {
+            Ok(outcome) => outcome,
+            Err(_) => Err(Error::new(
+                ErrorCode::Transport,
+                "the MCP call task did not finish",
+            )),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::DEFAULT_STARTUP as STARTUP_DEADLINE;
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
 

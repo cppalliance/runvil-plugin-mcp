@@ -1,14 +1,15 @@
 //! Application-scoped MCP connections, Host permissions and frozen run catalogs.
 
 mod entry;
+mod policy;
 mod prelude;
 mod profile;
 mod script;
 mod server;
 mod structured;
 
+use policy::Policy;
 use profile::Profile;
-use rmcp::service::{Peer, RoleClient};
 use runvil_plugin_sdk::{
     BoxFuture, Caller, LuaError, LuaPrelude, LuaValue, Pack, PackInfo, Plugin, PluginHost,
     PluginRun, Preparation, Refusal, RenderContext, ToolCall, ToolError, ToolErrorKind, ToolInfo,
@@ -121,8 +122,9 @@ impl Plugin for Mcp {
                 if parsed.contains_key(&name) {
                     return Err(Refusal::new("duplicate MCP namespace"));
                 }
-                let result = entry::parse(&config, source).map(|dest| (dest.identity(), dest));
-                if let Ok((identity, _)) = &result
+                let result = entry::parse(&config, source)
+                    .and_then(|dest| Ok((dest.identity(), dest, Policy::parse(&config)?)));
+                if let Ok((identity, _, _)) = &result
                     && !destinations.insert(identity.clone())
                 {
                     return Err(Refusal::new("configure each MCP destination only once"));
@@ -151,19 +153,20 @@ impl Plugin for Mcp {
         for (name, result) in parsed {
             let (tx, state) = watch::channel(State::Starting);
             let start = Arc::new(tokio::sync::Notify::new());
-            let (identity, connection) = match result {
-                Ok((identity, dest)) => {
+            let (identity, policy, connection) = match result {
+                Ok((identity, dest, policy)) => {
                     let gate = start.clone();
                     let namespace = name.clone();
+                    let startup = policy.startup;
                     let connection = handle.spawn(async move {
                         gate.notified().await;
-                        server::run(namespace, dest, server::STARTUP_DEADLINE, tx).await;
+                        server::run(namespace, dest, startup, tx).await;
                     });
-                    (identity, Some(connection))
+                    (identity, policy, Some(connection))
                 }
                 Err(reason) => {
                     tx.send_replace(State::Failed(reason.into()));
-                    (String::new(), None)
+                    (String::new(), Policy::default(), None)
                 }
             };
             connections.insert(
@@ -171,6 +174,7 @@ impl Plugin for Mcp {
                 Server {
                     start,
                     identity,
+                    policy,
                     state,
                     connection,
                 },
@@ -549,12 +553,12 @@ impl Access {
         Ok(())
     }
 
-    async fn peer(
+    async fn dispatch(
         &self,
         namespace: &str,
         identity: &str,
         check: impl FnOnce(&server::Ready) -> bool,
-    ) -> Result<Peer<RoleClient>, ToolError> {
+    ) -> Result<server::Dispatch, ToolError> {
         let server = self
             .servers
             .connections
@@ -563,6 +567,8 @@ impl Access {
         if !self.allowed.contains(namespace) || server.identity != identity {
             return Err(unavailable());
         }
+        // Queue before borrowing the peer. It may be replaced while waiting.
+        let permit = server.policy.admit().await?;
         let mut rx = server.state.clone();
         if matches!(*rx.borrow(), State::Starting) {
             server.start.notify_one();
@@ -577,7 +583,11 @@ impl Access {
         if !check(ready) {
             return Err(unavailable());
         }
-        Ok(ready.peer.clone())
+        Ok(server::Dispatch {
+            runtime: self.servers.runtime.clone().ok_or_else(unavailable)?,
+            peer: ready.peer.clone(),
+            permit,
+        })
     }
 }
 
@@ -659,22 +669,17 @@ impl Pack for Catalog {
                 })?;
                 (route, args, server::Format::Text)
             };
-            let peer = self
+            let dispatch = self
                 .access
-                .peer(&route.namespace, &route.identity, |ready| {
+                .dispatch(&route.namespace, &route.identity, |ready| {
                     ready
                         .catalog
                         .get(&route.name)
                         .is_some_and(|info| info.input_schema == route.tool.input_schema)
                 })
                 .await?;
-            let runtime = self
-                .access
-                .servers
-                .runtime
-                .as_ref()
-                .ok_or_else(unavailable)?;
-            server::call(runtime, peer, route.name.clone(), args, format)
+            dispatch
+                .call(route.name.clone(), args, format)
                 .await
                 .map(ToolOutput::untrusted)
         })

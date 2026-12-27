@@ -199,6 +199,10 @@ class Handler(BaseHTTPRequestHandler):
         self.server.mcp_headers.append({
             k.lower(): v for k, v in self.headers.items() if k.lower().startswith("mcp-")
         })
+        if request["method"] == self.server.stall_once:
+            self.server.stall_once = None
+            self.server.stop.wait(timeout=8)
+            return
         if request["method"] == self.server.challenge_method:
             self.send_response(401)
             self.send_header("WWW-Authenticate", 'Bearer realm="fixture-private-realm"')
@@ -242,6 +246,8 @@ def http_server(lifecycle="modern"):
         server.requests = []
         server.mcp_headers = []
         server.challenge_method = None
+        server.stall_once = None
+        server.stop = threading.Event()
         server.rounds = []
         server.list_all = False
         server.legacy_version = None
@@ -254,6 +260,7 @@ def http_server(lifecycle="modern"):
         try:
             yield server
         finally:
+            server.stop.set()
             server.shutdown()
             thread.join()
 
@@ -312,7 +319,7 @@ class Transports(unittest.TestCase):
             RUNVIL_MODEL="openai/gpt-5", HOME=str(self.root), USERPROFILE=str(self.root),
         )
 
-    def configure(self, server, lifecycle="modern", remote="remote"):
+    def configure(self, server, lifecycle="modern", remote="remote", **policy):
         self.config.write_text(json.dumps({"mcpServers": {
             "demo": {
                 "command": sys.executable, "args": ["-u", str(Path(__file__).resolve()), "--stdio", lifecycle],
@@ -321,6 +328,7 @@ class Transports(unittest.TestCase):
             remote: {
                 "url": f"http://127.0.0.1:{server.server_port}/mcp",
                 "headers": {"Authorization": "Bearer server-secret"},
+                **policy,
             },
         }}), encoding="utf8")
 
@@ -402,8 +410,8 @@ assert(tools.call("mcp/instructions", {{server="demo"}}) == "{'fixture-private-i
         prompt = PROMPT.split("tools.offer_dynamic")[0] + source + "\n```\n"
         (self.workspace / "client.md").write_text(prompt, encoding="utf8")
 
-    def docs_only(self, server, capabilities):
-        self.configure(server, remote="docs")
+    def docs_only(self, server, capabilities, **policy):
+        self.configure(server, remote="docs", **policy)
         server.capabilities = capabilities
         (self.workspace / "runvil.toml").write_text(
             '[mcp]\nservers = ["docs"]\n', encoding="utf8",
@@ -570,8 +578,45 @@ return result.values[1]
             "RUNVIL_MCP_CONFIG", "mcpResolvedServers", "runvil.toml", "mcpDeferred",
             MODERN, LEGACY, "2024-11-05", "2 minutes", "5 minutes", "8 MiB",
             "Offline replay", "cancellation", "authorization challenge",
+            "startupTimeout", "callTimeout", "maxConcurrentCalls", "queueCapacity", "maxResultBytes",
         ):
             self.assertIn(topic, help_text)
+
+    def test_server_startup_timeout_stops_a_stalled_listing(self):
+        with http_server() as server:
+            self.docs_only(server, {"tools": {}}, startupTimeout=1)
+            server.stall_once = "tools/list"
+            error = self.invoke("--workspace", "prompts", "client.md", "--plugin", LIB, success=False)
+            self.assertIn("did not finish starting within 1 second", error)
+            self.assertEqual(server.methods, ["server/discover", "tools/list"])
+
+    def test_call_timeout_releases_server_capacity_for_the_next_operation(self):
+        self.script("""\
+local ok = pcall(tools.call, "mcp/remote__greet")
+assert(not ok)
+return tools.call("mcp/remote__other")
+""")
+        with http_server() as server:
+            self.configure(server, callTimeout=1, maxConcurrentCalls=1)
+            server.stall_once = "tools/call"
+            answer = self.invoke("--workspace", "prompts", "client.md", "--plugin", LIB)
+            self.assertIn("hello from http", answer)
+            calls = [r["params"]["name"] for r in server.requests if r["method"] == "tools/call"]
+            self.assertEqual(calls, ["greet", "other"])
+
+    def test_result_budget_stops_pagination_and_keeps_other_servers_independent(self):
+        self.script("""\
+assert(not pcall(tools.call, "mcp/resources", {server="remote"}))
+assert(not pcall(tools.call, "mcp/structured", {server="remote",tool="greet"}))
+assert(not pcall(tools.call, "mcp/remote__greet"))
+return tools.call("mcp/demo__greet")
+""")
+        with http_server() as server:
+            self.configure(server, maxResultBytes=8)
+            answer = self.invoke("--workspace", "prompts", "client.md", "--plugin", LIB)
+            self.assertIn("hello from stdio", answer)
+            self.assertEqual(server.methods.count("resources/list"), 1)
+            self.assertEqual(server.methods.count("tools/call"), 2)
 
     @unittest.skipUnless(LINKED_CANDIDATE, "set RUNVIL_TEST_LINKED_AGENT for the upgrade check")
     def test_linked_upgrade_preserves_recordings_and_matches_exported_help(self):

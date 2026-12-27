@@ -155,7 +155,7 @@ impl Operation {
         }
     }
 
-    async fn execute(self, peer: Peer<RoleClient>) -> Result<String, ToolError> {
+    async fn execute(self, peer: Peer<RoleClient>, limit: usize) -> Result<String, ToolError> {
         match self {
             // Only an explicit request puts server prose in the journal.
             Self::Instructions => {
@@ -171,7 +171,7 @@ impl Operation {
                     .read_resource(ReadResourceRequestParams::new(uri))
                     .await
                     .map_err(|e| server::make_service_error(&e))?;
-                let mut parts = Items::default();
+                let mut parts = Items::new(limit);
                 for part in result.contents {
                     parts.push(resources::content(part)?)?;
                 }
@@ -191,12 +191,12 @@ impl Operation {
                     .map_err(|e| server::make_service_error(&e))?;
                 prompts::suggestions(answer.completion)
             }
-            Self::Resources | Self::Templates | Self::Prompts => self.list(&peer).await,
+            Self::Resources | Self::Templates | Self::Prompts => self.list(&peer, limit).await,
         }
     }
 
-    async fn list(&self, peer: &Peer<RoleClient>) -> Result<String, ToolError> {
-        let mut items = Items::default();
+    async fn list(&self, peer: &Peer<RoleClient>, limit: usize) -> Result<String, ToolError> {
+        let mut items = Items::new(limit);
         let mut cursor = None;
         let mut seen = HashSet::new();
         for _ in 0..server::MAX_LIST_PAGES {
@@ -248,20 +248,28 @@ impl Operation {
 
 // Keep a bounded result as pages arrive. A failed page discards the whole
 // answer, never a partial list that looks complete to a script.
-#[derive(Default)]
 struct Items {
     body: String,
     count: usize,
+    limit: usize,
 }
 
 impl Items {
+    fn new(limit: usize) -> Self {
+        Self {
+            body: String::new(),
+            count: 0,
+            limit,
+        }
+    }
+
     fn push(&mut self, item: Value) -> Result<(), ToolError> {
         if self.count >= MAX_ITEMS {
             return Err(failed("MCP list exceeds 4096 entries"));
         }
         let item = item.to_string();
-        if self.body.len() + item.len() + 2 > runvil_plugin_sdk::sys::RV_MAX_RESULT {
-            return Err(failed("MCP result exceeds 16 MiB"));
+        if self.body.len() + item.len() + 2 > self.limit {
+            return Err(crate::policy::oversized(self.limit));
         }
         self.body.push(if self.count == 0 { '[' } else { ',' });
         self.body.push_str(&item);
@@ -311,16 +319,17 @@ pub(super) async fn call(
             "the selected MCP server does not advertise this capability",
         ));
     }
-    let peer = access
-        .peer(&namespace, identity, |ready| {
+    let dispatch = access
+        .dispatch(&namespace, identity, |ready| {
             ready
                 .peer
                 .peer_info()
                 .is_some_and(|info| operation.supported(&Capabilities::from(&info.capabilities)))
         })
         .await?;
-    let runtime = access.servers.runtime.as_ref().ok_or_else(unavailable)?;
-    server::execute(runtime, operation.execute(peer)).await
+    dispatch
+        .execute(|peer, limit| operation.execute(peer, limit))
+        .await
 }
 
 #[cfg(test)]
@@ -329,8 +338,8 @@ mod tests {
 
     #[test]
     fn lists_preserve_empty_answers_and_enforce_limits_at_the_boundary() {
-        assert_eq!(Items::default().finish(), "[]");
-        let mut items = Items::default();
+        assert_eq!(Items::new(2).finish(), "[]");
+        let mut items = Items::new(runvil_plugin_sdk::sys::RV_MAX_RESULT);
         for _ in 0..MAX_ITEMS {
             items.push(json!(0)).unwrap();
         }
