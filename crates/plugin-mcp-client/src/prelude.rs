@@ -1,5 +1,5 @@
 //! Resolve original MCP names against the run's frozen, permitted tools.
-use super::{Routes, RunCatalog};
+use crate::catalog::{Routes, RunCatalog};
 use runvil_plugin_sdk::{LuaError, LuaKind, LuaPrelude, LuaValue, drop_userdata, sys::*};
 use std::{
     collections::BTreeSet,

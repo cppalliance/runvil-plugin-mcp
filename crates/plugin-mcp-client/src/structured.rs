@@ -1,7 +1,7 @@
 //! A recorded Lua call with both parts of one MCP result. The host chooses
 //! how to decode a tool before dispatch, so text calls keep their original IDs.
 
-use super::{Route, RunCatalog};
+use crate::catalog::{Route, RunCatalog};
 use rmcp::model::JsonObject;
 use runvil_plugin_sdk::{Caller, ToolError, ToolErrorKind, ToolInfo};
 use serde::Deserialize;

@@ -106,11 +106,17 @@ impl Local {
 impl Destination {
     pub(crate) fn identity(&self) -> String {
         use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
         let address = match self {
             Self::Remote(e) => serde_json::json!(["http", e.url]),
             Self::Local(e) => serde_json::json!(["stdio", e.command, e.args, e.cwd]),
         };
-        crate::hex(&Sha256::digest(address.to_string().as_bytes()))
+        let hash = Sha256::digest(address.to_string().as_bytes());
+        let mut encoded = String::with_capacity(hash.len() * 2);
+        for byte in hash {
+            let _ = write!(encoded, "{byte:02x}");
+        }
+        encoded
     }
 }
 

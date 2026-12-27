@@ -35,21 +35,34 @@ use tokio::runtime::Handle;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 
+use crate::catalog::ListingBudget;
 use crate::entry::Destination;
 use crate::policy::{Permit, Policy};
 
 /// Maximum `tools/list` pages accepted from one MCP server.
-pub(super) const MAX_LIST_PAGES: usize = 64;
-
-/// Maximum tools accepted from one MCP server across all pages.
-const MAX_TOOLS: usize = 1_000;
-
-/// Maximum serialized size in bytes of one server's full tool listing.
-const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_LIST_PAGES: usize = 64;
 
 /// What a content block this change does not know becomes. rmcp's content
 /// types are `#[non_exhaustive]`, so a new kind reaches this text.
 const UNSUPPORTED: &str = "[unsupported content omitted]";
+
+/// Shared connection table owned by one loaded [`crate::Mcp`] instance.
+#[derive(Default)]
+pub(crate) struct Servers {
+    pub(crate) connections: BTreeMap<String, Server>,
+    pub(crate) runtime: Option<Handle>,
+    pub(crate) deferred: bool,
+}
+
+impl Servers {
+    pub(crate) fn abort_all(&self) {
+        for server in self.connections.values() {
+            if let Some(connection) = &server.connection {
+                connection.abort();
+            }
+        }
+    }
+}
 
 /// The current connection. A legacy session can return to `Starting` while
 /// a replacement negotiates and lists its tools.
@@ -574,40 +587,6 @@ fn mcp_tool_info(namespace: &str, tool: rmcp::model::Tool) -> ToolInfo {
             .with_open_world_hint(annotations.open_world_hint);
     }
     info
-}
-
-/// Apply the same limits to an original server listing and a restored one.
-#[derive(Default)]
-pub(crate) struct ListingBudget {
-    pub(super) count: usize,
-    bytes: usize,
-}
-
-impl ListingBudget {
-    pub(crate) fn accept(&mut self, info: &ToolInfo) -> Result<(), &'static str> {
-        if self.count >= MAX_TOOLS
-            || info.name.is_empty()
-            || info.name.chars().any(char::is_control)
-            || info.description.is_empty()
-            || info.description.len() > runvil_plugin_sdk::sys::RV_MAX_TOOL_TEXT
-            || !info.input_schema.is_object()
-            || info.input_schema.get("type").is_some_and(|t| t != "object")
-            || info.output_schema.as_ref().is_some_and(|s| !s.is_object())
-        {
-            return Err("invalid or oversized MCP catalog");
-        }
-        let bytes = serde_json::to_vec(info)
-            .map_err(|_| "invalid MCP tool")?
-            .len();
-        if bytes > runvil_plugin_sdk::sys::RV_MAX_TOOL_JSON - 128
-            || self.bytes + bytes > MAX_CATALOG_BYTES
-        {
-            return Err("invalid or oversized MCP catalog");
-        }
-        self.bytes += bytes;
-        self.count += 1;
-        Ok(())
-    }
 }
 
 async fn list_ready(

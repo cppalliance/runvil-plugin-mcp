@@ -4,7 +4,9 @@
 mod prompts;
 mod resources;
 
-use super::{Access, RunCatalog, profile::Capabilities, server, unavailable};
+use crate::catalog::{Access, RunCatalog, unavailable};
+use crate::profile::Capabilities;
+use crate::server;
 use rmcp::model::{
     CompleteRequestParams, GetPromptRequestParams, PaginatedRequestParams,
     ReadResourceRequestParams,

@@ -1,4 +1,13 @@
-use super::*;
+use std::collections::BTreeSet;
+
+use runvil_plugin_sdk::{Pack, Plugin, Preparation, ToolInfo};
+use serde_json::{Value, json};
+
+use crate::catalog::{Access, PROFILES, TARGETS, local_name, unavailable, valid_namespace};
+use crate::entry;
+use crate::plugin::Mcp;
+use crate::script;
+use crate::server::{self, State};
 
 fn catalog_for(plugin: &Mcp, settings: &str) -> Box<dyn Pack> {
     plugin
@@ -48,7 +57,7 @@ fn names_are_stable_disjoint_and_fit_the_wire_budget() {
 #[test]
 fn playback_preserves_explicit_empty_selection_and_rejects_tampered_routes() {
     let plugin = Mcp::load().unwrap();
-    assert!(plugin.thread.is_none());
+    assert!(!plugin.has_thread());
     assert!(plugin.servers.runtime.is_none());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
