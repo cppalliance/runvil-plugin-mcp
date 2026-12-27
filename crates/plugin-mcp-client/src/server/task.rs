@@ -1,16 +1,19 @@
 //! Opt in on one Lua operation, not on the shared peer. Keep task IDs on
 //! this peer: a server may treat them as bearer credentials.
 
-use super::{Error, ErrorCode, Format, make_service_error, render, request};
+use std::time::Duration;
+
 use rmcp::model::{
     CallToolResult, CancelTaskParams, CancelTaskRequest, ClientCapabilities, ClientRequest,
     GetTaskParams, GetTaskRequest, JsonObject, RequestMetaObject, ServerResult, TASKS_EXTENSION_ID,
     TaskPayload, TaskStatus,
 };
 use rmcp::service::{Peer, PeerRequestOptions, RoleClient};
+use runvil_plugin_sdk::{ToolError as Error, ToolErrorKind as ErrorCode};
 use serde_json::Value;
-use std::time::Duration;
 use tokio::runtime::Handle;
+
+use super::dispatch::{Format, make_service_error, render, render_answer, render_text, request};
 
 fn options() -> PeerRequestOptions {
     let mut caps = ClientCapabilities::default();
@@ -135,7 +138,7 @@ fn finish(result: JsonObject, id: &str, limit: usize) -> Result<String, Error> {
     }
     // Inspect decoded values before serialization, including structured-only
     // errors. Never match the generated envelope keys against the handle.
-    let text = super::render_text(&result, Format::Structured);
+    let text = render_text(&result, Format::Structured);
     if text.contains(id)
         || result
             .structured_content
@@ -146,7 +149,7 @@ fn finish(result: JsonObject, id: &str, limit: usize) -> Result<String, Error> {
             "MCP task answer contained a private task identifier",
         ));
     }
-    super::render_answer(result, text, Format::Structured, limit)
+    render_answer(result, text, Format::Structured, limit)
 }
 
 fn contains_id(value: &Value, id: &str) -> bool {
