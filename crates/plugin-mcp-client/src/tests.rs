@@ -392,6 +392,69 @@ async fn expired_pages_refresh_once_for_concurrent_runs_without_mutating_old_too
     .unwrap();
 }
 
+#[tokio::test]
+async fn queued_host_rechecks_the_tool_after_another_host_refreshes_it() {
+    use tokio::time::{Duration, timeout};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = json!({"mcpResolvedServers":{"demo":{
+        "url":format!("http://{}/mcp", listener.local_addr().unwrap()),
+        "maxConcurrentCalls":1,"queueCapacity":1
+    }}});
+    let plugin = Mcp::load_with(&config.to_string()).unwrap();
+    let host = || Access {
+        servers: plugin.servers.clone(),
+        allowed: BTreeSet::from(["demo".to_owned()]),
+        inherit_offline: false,
+    };
+    let (a, b) = (host(), host());
+    let identity = &plugin.servers.connections["demo"].identity;
+    let page = |name: &str| {
+        json!({
+            "resultType":"complete","ttlMs":0,"cacheScope":"private",
+            "tools":[{"name":name,"inputSchema":{"type":"object"}}]
+        })
+    };
+    timeout(Duration::from_secs(10), async {
+        let server = async {
+            reply_once(
+                &listener,
+                "server/discover",
+                json!({
+                    "resultType":"complete","supportedVersions":["2026-07-28"],
+                    "capabilities":{"tools":{}},"ttlMs":0,"cacheScope":"private"
+                }),
+            )
+            .await;
+            reply_once(&listener, "tools/list", page("old")).await;
+        };
+        a.start_selected();
+        let (first, ()) = tokio::join!(a.snapshot(true), server);
+        assert!(first.unwrap().lookup("demo", "old").is_some());
+        let old = |ready: &server::Ready| ready.catalog.contains_key("old");
+        let active = a.dispatch("demo", identity, old).await.unwrap();
+        let mut queued = Box::pin(b.dispatch("demo", identity, old));
+        assert!(futures_util::poll!(&mut queued).is_pending());
+        let full = a.dispatch("demo", identity, old).await.err().unwrap();
+        assert!(full.message().contains("not sent"));
+
+        let (next, ()) = tokio::join!(
+            a.snapshot(true),
+            reply_once(&listener, "tools/list", page("new"))
+        );
+        assert!(next.unwrap().lookup("demo", "new").is_some());
+        drop(active);
+        assert_eq!(queued.await.err().unwrap(), unavailable());
+        assert!(
+            b.dispatch("demo", identity, |r| r.catalog.contains_key("new"))
+                .await
+                .is_ok()
+        );
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn only_file_configuration_expands_variables() {
     let vars = entry::Vars {

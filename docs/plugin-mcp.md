@@ -226,6 +226,8 @@ These optional integer settings go on a server entry in the JSON file. Embedding
 - `queueCapacity`: 0 to 65,535 waiting calls. Requires `maxConcurrentCalls` and defaults to 0. The example admits four active calls and eight waiting calls. A thirteenth call fails as busy before dispatch.
 - `maxResultBytes`: 1 to 16,777,216 bytes. Default 16 MiB. Counts UTF-8 text, including a remote tool's error text, or the encoded JSON result. Client diagnostics such as authorization challenges remain readable. This is a result limit, not a limit on network traffic. An oversized answer fails the call instead of returning truncated data. The server may already have completed the operation.
 
+Queued calls check the current server and tool schema when a slot opens. If another run refreshed the catalog and the requested tool disappeared or changed its input schema, the queued call fails before dispatch. Start a new run to use the updated catalog.
+
 Limits apply to live calls. Replay uses the recorded answers. A bad setting makes that server unavailable, with its reason reported if all selected servers fail.
 
 ## Startup, limits and replay
