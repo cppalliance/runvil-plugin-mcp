@@ -31,7 +31,7 @@ if issue == nil then return "Issue lookup unavailable" end
 return tools.call(issue, { owner = "example", repo = "project", issue_number = 42 })
 ```
 
-`mcp:tool(server, name)` returns a Runvil Tool like `tools.get`, or `nil` if the tool is unavailable. Inspect `issue.description` and `issue.parameters`, call it directly, or pass it to `tools.offer` or `tools.offer_dynamic`. Looking it up does not offer it to the model.
+`mcp:tool(server, name)` returns a Runvil Tool like `tools.get`, or `nil` if the tool is unavailable. Inspect `issue.description` and `issue.parameters`, then pass the Tool to `tools.call`, `tools.offer` or `tools.offer_dynamic`. Looking it up does not offer it to the model.
 
 `mcp:servers()` lists the permitted servers with at least one tool in this run. `mcp:tools(server)` lists their original tool names, or an empty list for an unavailable server. Both lists are sorted. All three lookups use the frozen catalog, including on replay.
 
@@ -52,7 +52,21 @@ end
 
 ## Results and errors
 
-`tools.call` returns a string. The client joins text blocks and embedded text resources with blank lines. A resource link becomes a URI label. Images, audio and binary resources become placeholders. If the server sends an empty content list, the client returns `structuredContent` as JSON text when present, otherwise an empty string. When both are present, content blocks take precedence.
+Calling a remote tool directly returns a string. The client joins text blocks and embedded text resources with blank lines. A resource link becomes a URI label. Images, audio and binary resources become placeholders. If the server sends an empty content list, the client returns `structuredContent` as JSON text when present, otherwise an empty string. When both are present, content blocks take precedence.
+
+To keep both parts of one answer, use the Lua-only `mcp/structured` helper instead of calling the remote tool twice:
+
+```lua
+local result = tools.call("mcp/structured", {
+    server = "github", tool = "get_issue",
+    arguments = { owner = "example", repo = "project", issue_number = 42 }
+})
+local data = result.structuredContent
+if type(data) == "table" and type(data.title) == "string" then return data.title end
+return result.text
+```
+
+`arguments` defaults to an empty object. `text` contains the rendered content blocks, or an empty string. `structuredContent` contains the server's JSON value, `json.null` for explicit null, or `nil` when absent. Validate the shape before using it. The helper participates in replay and stays out of model offers. It requires at least one remote tool and one free slot within the catalog limits. Check `tools.get("mcp/structured")` when working with older recordings or full catalogs.
 
 Treat descriptions, annotations and results as external data. The plugin marks tool output untrusted. Lua receives the text verbatim. Read-only and idempotent hints describe a server's claims, not permission to call it.
 

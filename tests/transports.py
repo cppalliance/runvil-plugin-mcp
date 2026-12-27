@@ -56,6 +56,8 @@ def reply(request, transport, lifecycle="modern"):
     elif method == "tools/call":
         assert request["params"]["name"] in ("greet", "other")
         result = {"content": [{"type": "text", "text": f"hello from {transport}"}]}
+        if request["params"]["name"] == "greet":
+            result["structuredContent"] = {"transport": transport, "arguments": request["params"]["arguments"]}
     else:
         result = {}
     if lifecycle == "modern":
@@ -94,12 +96,17 @@ class Handler(BaseHTTPRequestHandler):
                 "type": "function_call", "id": "f1", "call_id": "one",
                 "name": "mcp_remote__greet", "arguments": "{}",
             }
-        elif len(self.server.rounds) == 2:
+        elif self.server.list_all and len(self.server.rounds) == 2:
+            output = {
+                "type": "function_call", "id": "catalog", "call_id": "all",
+                "name": "GetDynamicTools", "arguments": "{}",
+            }
+        elif len(self.server.rounds) == 2 + self.server.list_all:
             output = {
                 "type": "function_call", "id": "f2", "call_id": "two",
                 "name": "GetDynamicTools", "arguments": '{"toolName":"mcp_demo__other"}',
             }
-        elif len(self.server.rounds) == 3:
+        elif len(self.server.rounds) == 3 + self.server.list_all:
             output = {
                 "type": "function_call", "id": "f3", "call_id": "three",
                 "name": "CallDynamicTool", "arguments": '{"toolName":"mcp_demo__other","arguments":{}}',
@@ -168,6 +175,7 @@ def http_server(lifecycle="modern"):
         server.mcp_headers = []
         server.challenge_method = None
         server.rounds = []
+        server.list_all = False
         server.legacy_version = None
         server.expire_session = False
         server.offered_versions = []
@@ -318,7 +326,7 @@ assert(info.instructions == nil and info._meta == nil)
             self.assertFalse((self.root / "starts.txt").exists())
         for topic in (
             "mcp:servers()", "mcp:server(name)", "mcp:tools(server)", "mcp:tool(server, name)",
-            "mcp:offer(", "mcp:offer_dynamic(", "structuredContent", "isError",
+            "mcp:offer(", "mcp:offer_dynamic(", "mcp/structured", "structuredContent", "isError",
             "RUNVIL_MCP_CONFIG", "mcpResolvedServers", "runvil.toml", "mcpDeferred",
             MODERN, LEGACY, "2024-11-05", "2 minutes", "5 minutes", "8 MiB",
             "Offline replay", "cancellation", "authorization challenge",
@@ -374,6 +382,37 @@ return tools.call(greet, {})
     def test_model_sees_only_promoted_schemas_and_can_call_them(self):
         self.exercise_offers(PROMPT.split("return tools.call")[0] + 'mcp:offer("demo", "greet")\n')
 
+    def test_structured_result_is_one_recorded_call(self):
+        prompt = PROMPT.split("tools.offer_dynamic")[0] + """\
+local result = tools.call("mcp/structured", {
+    server = "remote", tool = "greet", arguments = { language = "en" }
+})
+assert(result.text == "hello from http")
+assert(result.structuredContent.transport == "http")
+assert(result.structuredContent.arguments.language == "en")
+local plain = tools.call("mcp/structured", { server = "demo", tool = "other" })
+assert(plain.structuredContent == nil)
+return result.text .. plain.text
+```
+"""
+        (self.workspace / "client.md").write_text(prompt, encoding="utf8")
+        args = ["--workspace", "prompts", "--plugin", LIB, "--journal", "structured.db"]
+        with http_server() as server:
+            self.configure(server)
+            self.assertIn("hello from httphello from stdio", self.invoke("client.md", *args))
+            self.assertEqual(server.methods.count("tools/call"), 1)
+        self.config.unlink()
+        replay = self.invoke("replay", "1", *args, "--offline")
+        self.assertIn("hello from httphello from stdio", replay)
+        self.assertEqual((self.root / "starts.txt").read_text(), "start\n")
+
+    def test_whole_pack_discovery_excludes_the_structured_helper(self):
+        self.exercise_offers(PROMPT.split("return tools.call")[0], "--plugin", LIB, list_all=True)
+
+    def test_static_offer_excludes_the_structured_helper(self):
+        self.exercise_offers(PROMPT.split("return tools.call")[0] + 'tools.offer("mcp/structured")\n',
+                             "--plugin", LIB)
+
     def test_grouped_offers_resolve_every_name_before_promotion(self):
         prompt = PROMPT.split("tools.offer_dynamic")[0] + """\
 mcp:offer_dynamic("demo")
@@ -385,9 +424,10 @@ mcp:offer("remote", {"greet", "other"})
 """
         self.exercise_offers(prompt, "--plugin", LIB)
 
-    def exercise_offers(self, preamble, *options):
+    def exercise_offers(self, preamble, *options, list_all=False):
         args = ["--workspace", "prompts", "--journal", "tools.db", *options]
         with http_server() as server:
+            server.list_all = list_all
             self.configure(server)
             self.env.update(OPENAI_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1",
                             RUNVIL_MODEL="openai-responses/gpt-5.4-mini")
@@ -399,7 +439,11 @@ return messages[#messages].content
             (self.workspace / "client.md").write_text(prompt, encoding="utf8")
             answer = self.invoke("client.md", *args)
             self.assertIn("finished", answer)
-            self.assertEqual(len(server.rounds), 4)
+            self.assertEqual(len(server.rounds), 5 if list_all else 4)
+            if list_all:
+                listing = json.dumps(server.rounds[2]["input"])
+                self.assertIn("mcp_demo__other", listing)
+                self.assertNotIn("mcp_structured", listing)
             for request in server.rounds:
                 names = [tool["name"] for tool in request["tools"]]
                 self.assertCountEqual(names, [

@@ -335,17 +335,17 @@ async fn expired_pages_refresh_once_for_concurrent_runs_without_mutating_old_too
         };
         let (old, ()) = tokio::join!(prepare(), initial);
         let names = |pack: &dyn Pack| pack.tools().into_iter().map(|t| t.name).collect::<Vec<_>>();
-        assert_eq!(names(&*old), ["demo__first", "demo__old"]);
+        assert_eq!(names(&*old), ["demo__first", "demo__old", "structured"]);
         let (a, b, ()) = tokio::join!(
             prepare(),
             prepare(),
             reply_once(&listener, "tools/list", page("new", 60_000))
         );
         // RMCP reuses the still-fresh first page and requests only page two.
-        assert_eq!(names(&*a), ["demo__first", "demo__new"]);
-        assert_eq!(names(&*b), ["demo__first", "demo__new"]);
-        assert_eq!(names(&*prepare().await), ["demo__first", "demo__new"]);
-        assert_eq!(names(&*old), ["demo__first", "demo__old"]);
+        assert_eq!(names(&*a), ["demo__first", "demo__new", "structured"]);
+        assert_eq!(names(&*b), names(&*a));
+        assert_eq!(names(&*prepare().await), names(&*a));
+        assert_eq!(names(&*old), ["demo__first", "demo__old", "structured"]);
     })
     .await
     .unwrap();

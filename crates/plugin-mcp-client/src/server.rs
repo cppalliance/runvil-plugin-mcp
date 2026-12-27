@@ -787,10 +787,15 @@ fn make_service_error(error: &ServiceError) -> Error {
     Error::new(code, text)
 }
 
-/// Maps the answer to a `tools/call` request to its text.
-fn output(response: Result<ServerResult, ServiceError>) -> Result<String, Error> {
+#[derive(Clone, Copy)]
+pub(crate) enum Format {
+    Text,
+    Structured,
+}
+
+fn output(response: Result<ServerResult, ServiceError>, format: Format) -> Result<String, Error> {
     match response.map_err(|e| make_service_error(&e))? {
-        ServerResult::CallToolResult(result) => render(&result),
+        ServerResult::CallToolResult(result) => render(result, format),
         _ => Err(Error::new(
             ErrorCode::Backend,
             "the MCP server answered a tool call with something other than a tool result",
@@ -801,8 +806,9 @@ fn output(response: Result<ServerResult, ServiceError>) -> Result<String, Error>
 /// Joins a result's text blocks, embedded text resources, and placeholders
 /// with blank lines (or `structured_content` when `content` is empty). An
 /// `is_error` result becomes a backend error that carries the server's text.
-fn render(result: &CallToolResult) -> Result<String, Error> {
-    let text = if result.content.is_empty() {
+fn render(result: CallToolResult, format: Format) -> Result<String, Error> {
+    let failed = result.is_error == Some(true);
+    let text = if result.content.is_empty() && (failed || matches!(format, Format::Text)) {
         result
             .structured_content
             .as_ref()
@@ -841,7 +847,7 @@ fn render(result: &CallToolResult) -> Result<String, Error> {
         }
         out
     };
-    if result.is_error == Some(true) {
+    if failed {
         let message = if text.trim().is_empty() {
             "the MCP tool reported an error and gave no text".to_owned()
         } else {
@@ -849,7 +855,24 @@ fn render(result: &CallToolResult) -> Result<String, Error> {
         };
         return Err(Error::new(ErrorCode::Backend, message));
     }
-    Ok(text)
+    match format {
+        Format::Text => Ok(text),
+        Format::Structured => {
+            let mut fields = JsonObject::new();
+            fields.insert("text".into(), Value::String(text));
+            if let Some(data) = result.structured_content {
+                fields.insert("structuredContent".into(), data);
+            }
+            let encoded = Value::Object(fields).to_string();
+            if encoded.len() > runvil_plugin_sdk::sys::RV_MAX_RESULT {
+                return Err(Error::new(
+                    ErrorCode::Backend,
+                    "structured MCP result exceeds the result size limit",
+                ));
+            }
+            Ok(encoded)
+        }
+    }
 }
 
 /// A spawned call, aborted when the call awaiting it is dropped.
@@ -889,6 +912,7 @@ async fn send(
     peer: Peer<RoleClient>,
     name: String,
     arguments: JsonObject,
+    format: Format,
     runtime: Handle,
     deadline: Duration,
 ) -> Result<String, Error> {
@@ -906,7 +930,7 @@ async fn send(
         };
         let response = handle.await_response().await;
         guard.armed = None;
-        output(response)
+        output(response, format)
     };
     match tokio::time::timeout(deadline, call).await {
         Ok(outcome) => outcome,
@@ -924,9 +948,16 @@ pub(crate) async fn call(
     peer: Peer<RoleClient>,
     name: String,
     arguments: JsonObject,
+    format: Format,
 ) -> Result<String, Error> {
-    let mut task =
-        AbortOnDrop(runtime.spawn(send(peer, name, arguments, runtime.clone(), CALL_DEADLINE)));
+    let mut task = AbortOnDrop(runtime.spawn(send(
+        peer,
+        name,
+        arguments,
+        format,
+        runtime.clone(),
+        CALL_DEADLINE,
+    )));
     match (&mut task.0).await {
         Ok(outcome) => outcome,
         Err(_) => Err(Error::new(
@@ -1049,6 +1080,41 @@ mod tests {
     }
 
     #[test]
+    fn structured_calls_preserve_json_values_and_share_text_call_errors() {
+        for data in [
+            json!(null),
+            json!(false),
+            json!(42),
+            json!("a"),
+            json!([1, 2]),
+            json!({"a":1}),
+        ] {
+            let result: CallToolResult = serde_json::from_value(json!({
+                "content":[], "structuredContent":data, "_meta":{"private":"omitted"}
+            }))
+            .unwrap();
+            assert_eq!(
+                render(result.clone(), Format::Text).unwrap(),
+                data.to_string()
+            );
+            let encoded = render(result, Format::Structured).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&encoded).unwrap(),
+                json!({"text":"", "structuredContent":data})
+            );
+        }
+        let failure = serde_json::from_value::<CallToolResult>(json!({
+            "content":[{"type":"text","text":"failed"}], "isError":true
+        }))
+        .unwrap();
+        for format in [Format::Text, Format::Structured] {
+            let error = render(failure.clone(), format).unwrap_err();
+            assert_eq!(error.kind(), ErrorCode::Backend);
+            assert_eq!(error.message(), "failed");
+        }
+    }
+
+    #[test]
     fn protocol_errors_report_the_category_without_remote_details() {
         use rmcp::model::{ErrorCode as Rpc, ErrorData};
         for (code, kind, detail) in [
@@ -1076,7 +1142,7 @@ mod tests {
                 "fixture-secret",
                 Some(serde_json::json!({"key":"fixture-secret"})),
             );
-            let error = output(Err(ServiceError::McpError(rpc))).unwrap_err();
+            let error = output(Err(ServiceError::McpError(rpc)), Format::Text).unwrap_err();
             assert_eq!(error.kind(), kind);
             assert!(error.message().contains(detail));
             assert!(!error.message().contains("fixture-secret"));

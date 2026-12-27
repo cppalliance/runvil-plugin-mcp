@@ -4,11 +4,12 @@ mod entry;
 mod prelude;
 mod profile;
 mod server;
+mod structured;
 
 use profile::Profile;
 use runvil_plugin_sdk::{
     BoxFuture, LuaError, LuaPrelude, LuaValue, Pack, PackInfo, Plugin, PluginHost, PluginRun,
-    Preparation, Refusal, ToolCall, ToolError, ToolErrorKind, ToolInfo, ToolOutput,
+    Preparation, Refusal, RenderContext, ToolCall, ToolError, ToolErrorKind, ToolInfo, ToolOutput,
 };
 use serde_json::{Value, json};
 use server::{Server, State};
@@ -272,10 +273,29 @@ fn invalid() -> Refusal {
 struct RunCatalog {
     routes: Routes,
     profiles: BTreeMap<String, Profile>,
+    structured: Option<ToolInfo>,
     bytes: usize,
 }
 
 impl RunCatalog {
+    fn lookup(&self, server: &str, name: &str) -> Option<&Route> {
+        self.routes
+            .get(&local_name(server, name))
+            .filter(|r| r.namespace == server && r.name == name)
+    }
+
+    // Keep every previously valid catalog usable, including a full one.
+    fn add_structured(&mut self) -> Result<(), Refusal> {
+        if self.routes.is_empty() || self.routes.len() >= MAX_RUN_TOOLS {
+            return Ok(());
+        }
+        let helper = structured::definition();
+        if self.bytes + serde_json::to_vec(&helper).map_err(|_| invalid())?.len() <= MAX_RUN_BYTES {
+            self.structured = Some(helper);
+        }
+        Ok(())
+    }
+
     fn metadata(&self) -> Result<Value, Refusal> {
         let mut rows: serde_json::Map<_, _> = self
             .routes
@@ -368,13 +388,18 @@ impl Access {
         if required && !failed.is_empty() && failed.len() == self.allowed.len() {
             return Err(Refusal::new(failed.join(", ")));
         }
+        catalog.add_structured()?;
         Ok(catalog)
     }
 
-    fn restore(&self, tools: Vec<ToolInfo>, metadata: &Value) -> Result<RunCatalog, Refusal> {
+    fn restore(&self, mut tools: Vec<ToolInfo>, metadata: &Value) -> Result<RunCatalog, Refusal> {
         let mut catalog = RunCatalog::default();
         let mut listings = BTreeMap::new();
         let profiles = metadata.get(PROFILES);
+        let helper = tools
+            .iter()
+            .position(|t| t.name == structured::NAME)
+            .map(|i| tools.remove(i));
         if tools.len() > MAX_RUN_TOOLS
             || metadata.as_object().ok_or_else(invalid)?.len()
                 != tools.len() + usize::from(profiles.is_some())
@@ -442,6 +467,13 @@ impl Access {
                 catalog.profiles.insert(namespace.clone(), profile);
             }
         }
+        // Restore the exact tool set. Older journals predate the script helper.
+        if helper.is_some() {
+            catalog.add_structured()?;
+            if helper != catalog.structured {
+                return Err(invalid());
+            }
+        }
         Ok(catalog)
     }
 }
@@ -473,9 +505,23 @@ impl Pack for Catalog {
         self.snapshot
             .get()
             .into_iter()
-            .flat_map(|s| s.routes.values())
-            .map(|r| r.tool.clone())
+            .flat_map(|s| {
+                s.routes
+                    .values()
+                    .map(|r| &r.tool)
+                    .chain(s.structured.iter())
+            })
+            .cloned()
             .collect()
+    }
+    fn render(
+        &self,
+        _: &RenderContext<'_>,
+        mut offered: Vec<ToolInfo>,
+    ) -> Result<Vec<ToolInfo>, Refusal> {
+        // Whole-Pack offers must never expose a second path to remote tools.
+        offered.retain(|tool| tool.name != structured::NAME);
+        Ok(offered)
     }
     fn open<'a>(&self, lua: &LuaPrelude<'a>, env: LuaValue<'a>, id: &str) -> Result<(), LuaError> {
         prelude::install(lua, env, id, self.snapshot.clone())
@@ -488,11 +534,20 @@ impl Pack for Catalog {
                     "MCP server or tool changed. Start a new run.",
                 )
             };
-            let route = self
-                .snapshot
-                .get()
-                .and_then(|s| s.routes.get(call.tool()))
-                .ok_or_else(unavailable)?;
+            let snapshot = self.snapshot.get().ok_or_else(unavailable)?;
+            let (route, args, format) = if call.tool() == structured::NAME {
+                let (route, args) = structured::resolve(snapshot, call.caller(), call.arguments())?;
+                (route, args, server::Format::Structured)
+            } else {
+                let route = snapshot.routes.get(call.tool()).ok_or_else(unavailable)?;
+                let args = serde_json::from_str(call.arguments()).map_err(|_| {
+                    ToolError::new(
+                        ToolErrorKind::InvalidArguments,
+                        "expected a JSON argument object",
+                    )
+                })?;
+                (route, args, server::Format::Text)
+            };
             let server = self
                 .access
                 .servers
@@ -521,19 +576,13 @@ impl Pack for Catalog {
                 }
                 ready.peer.clone()
             };
-            let args = serde_json::from_str(call.arguments()).map_err(|_| {
-                ToolError::new(
-                    ToolErrorKind::InvalidArguments,
-                    "expected a JSON argument object",
-                )
-            })?;
             let runtime = self
                 .access
                 .servers
                 .runtime
                 .as_ref()
                 .ok_or_else(unavailable)?;
-            server::call(runtime, peer, route.name.clone(), args)
+            server::call(runtime, peer, route.name.clone(), args, format)
                 .await
                 .map(ToolOutput::untrusted)
         })

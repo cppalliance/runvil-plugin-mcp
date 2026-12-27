@@ -1,5 +1,5 @@
 //! Resolve original MCP names against the run's frozen, permitted tools.
-use super::{Routes, RunCatalog, local_name};
+use super::{Routes, RunCatalog};
 use runvil_plugin_sdk::{LuaError, LuaKind, LuaPrelude, LuaValue, drop_userdata, sys::*};
 use std::{
     collections::BTreeSet,
@@ -24,12 +24,10 @@ impl Index {
     }
 
     fn tool_id(&self, server: &str, name: &str) -> Result<Option<String>, LuaError> {
-        let key = local_name(server, name);
         Ok(self
-            .routes()?
-            .get(&key)
-            .filter(|route| route.namespace == server && route.name == name)
-            .map(|_| format!("{}/{key}", self.pack)))
+            .catalog()?
+            .lookup(server, name)
+            .map(|route| format!("{}/{}", self.pack, route.tool.name)))
     }
 }
 
