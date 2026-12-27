@@ -1,0 +1,6 @@
+# Written by vibelight. It chooses the crates a plain `vibelight` outlines:
+# edit `exclude` to change which of them are analyzed.
+workspace = true
+follow = ["**"]
+exclude = []
+out = ".vibelight"
