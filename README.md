@@ -16,4 +16,6 @@ Run linked-mode Cargo checks before building the exported library, or give them 
 
 The fixtures exercise 2024-11-05 over stdio, the March, June and November 2025 revisions over HTTP, and 2026-07-28 over both transports. The current checkout supplies the exported library. The linked client comes from the revision in the Agent build.
 
+For an upgrade check, keep the sibling Agent binary as the baseline and set `RUNVIL_TEST_LINKED_AGENT` to a second Agent executable built with this checkout linked in. The Python suite compares the candidate's embedded help with the exported library, records a run with the baseline, stops both servers, removes the configuration and replays offline with the candidate.
+
 Run `cargo test --locked` for catalog, restore and configuration tests. Build this checkout and the sibling `runvil-agent` checkout with `cargo build --locked`. Run `python tests/transports.py -v` here to exercise the linked client and the exported library against local stdio and Streamable HTTP servers. The tests use a loopback model fixture to inspect static offers and dynamic discovery. They record real tool calls, stop the servers and replay without credentials. No external services are needed.

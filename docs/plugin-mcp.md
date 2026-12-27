@@ -118,6 +118,8 @@ If a list changes during pagination, the client discards the partial list and st
 
 Offline replay restores the frozen catalog and the recorded answers without contacting the servers. Hosts can set `mcpDeferred` for a continuation to postpone connection startup until live work. A live call checks the server selection, destination, tool name and input schema again. Start a new run if the tool changed.
 
+When replaying after an upgrade, keep the same workspace permissions and plugin selection. Switching from Agent's bundled plugin to a separately loaded library can change the recorded workspace policy even when both provide `mcp`. If Agent reports `journal.policy_conflict`, restore the original selection.
+
 ## Connection failures
 
 The client allows 5 minutes for a dispatched call. On timeout or cancellation it stops waiting and requests cancellation when possible. Cancellation cannot undo work the server already completed.

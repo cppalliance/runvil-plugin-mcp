@@ -192,6 +192,7 @@ def http_server(lifecycle="modern"):
 
 ROOT = Path(__file__).resolve().parents[2]
 AGENT = ROOT / "runvil-agent/target/debug" / ("runvil.exe" if os.name == "nt" else "runvil")
+LINKED_CANDIDATE = os.environ.get("RUNVIL_TEST_LINKED_AGENT")
 LIB = ROOT / "runvil-plugin-mcp/target/debug" / {
     "win32": "plugin_mcp_client.dll",
     "darwin": "libplugin_mcp_client.dylib",
@@ -216,9 +217,9 @@ return tools.call("mcp/demo__greet", {}) .. tools.call("mcp/remote__greet", {})
 
 
 class Transports(unittest.TestCase):
-    def invoke(self, *args, success=True):
+    def invoke(self, *args, success=True, agent=AGENT):
         result = subprocess.run(
-            [AGENT, *args, "--no-keyring", "--no-user-plugins", "--no-system-plugins"],
+            [agent, *args, "--no-keyring", "--no-user-plugins", "--no-system-plugins"],
             cwd=self.root, env=self.env, capture_output=True, text=True, timeout=35,
         )
         output = result.stdout + result.stderr
@@ -315,13 +316,16 @@ assert(info.instructions == nil and info._meta == nil)
         error = self.invoke("replay", "1", *args, "--offline", success=False)
         self.assertIn("permissions changed", error)
 
+    def help_text(self, agent, *options):
+        return subprocess.run(
+            [agent, "doc", "mcp", *options],
+            cwd=self.root, env=self.env, capture_output=True, text=True, timeout=15, check=True,
+        ).stdout
+
     def test_dynamic_help_comes_from_the_exported_plugin(self):
         with http_server() as server:
             self.configure(server)
-            help_text = subprocess.run(
-                [AGENT, "doc", "mcp", "--plugin", LIB, "--no-default-plugins"],
-                cwd=self.root, env=self.env, capture_output=True, text=True, timeout=15, check=True,
-            ).stdout
+            help_text = self.help_text(AGENT, "--plugin", LIB, "--no-default-plugins")
             self.assertEqual(server.methods, [])
             self.assertFalse((self.root / "starts.txt").exists())
         for topic in (
@@ -332,6 +336,23 @@ assert(info.instructions == nil and info._meta == nil)
             "Offline replay", "cancellation", "authorization challenge",
         ):
             self.assertIn(topic, help_text)
+
+    @unittest.skipUnless(LINKED_CANDIDATE, "set RUNVIL_TEST_LINKED_AGENT for the upgrade check")
+    def test_linked_upgrade_preserves_recordings_and_matches_exported_help(self):
+        candidate = Path(LINKED_CANDIDATE).resolve(strict=True)
+        self.assertEqual(
+            self.help_text(candidate, "--no-user-plugins", "--no-system-plugins"),
+            self.help_text(AGENT, "--plugin", LIB, "--no-default-plugins"),
+        )
+        args = ["--workspace", "prompts", "--journal", "upgrade.db"]
+        with http_server() as server:
+            self.configure(server)
+            original = self.invoke("client.md", *args)
+            self.assertIn("hello from stdiohello from http", original.splitlines())
+        self.config.unlink()
+        replay = self.invoke("replay", "1", *args, "--offline", agent=candidate)
+        self.assertIn("hello from stdiohello from http", replay.splitlines())
+        self.assertEqual((self.root / "starts.txt").read_text(), "start\n")
 
     def test_linked(self):
         self.exercise(lifecycle="modern")
