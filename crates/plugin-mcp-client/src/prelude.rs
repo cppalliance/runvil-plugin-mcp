@@ -72,6 +72,7 @@ macro_rules! method {
 }
 
 const METHODS: &[RvMethod] = &[
+    method!(describe),
     method!(offer),
     method!(offer_dynamic),
     method!(tool),
@@ -171,6 +172,41 @@ fn tool<'a>(lua: &LuaPrelude<'a>, index: &Index, args: &[LuaValue<'a>]) -> Resul
     };
     let get = lua.user_value(*receiver, &TYPE.0, GET)?;
     lua.return_values(&lua.call(get, &[lua.new_string(id)?], 1)?)
+}
+
+fn describe<'a>(
+    lua: &LuaPrelude<'a>,
+    index: &Index,
+    args: &[LuaValue<'a>],
+) -> Result<(), LuaError> {
+    let [_, server, name] = args else {
+        return Err(LuaError::new("expected mcp:describe(server, tool)"));
+    };
+    let Some(route) = index
+        .catalog()?
+        .lookup(&lua.string_str(*server)?, &lua.string_str(*name)?)
+    else {
+        return lua.return_values(&[LuaValue::nil()]);
+    };
+    let tool = &route.tool;
+    let mut info = serde_json::json!({
+        "server": route.namespace,
+        "name": route.name,
+        "id": format!("{}/{}", index.pack, tool.name),
+        "title": tool.title,
+        "description": tool.description,
+        "input_schema": tool.input_schema,
+        "output_schema": tool.output_schema,
+        "read_only": tool.read_only_hint,
+        "destructive": tool.destructive_hint,
+        "idempotent": tool.idempotent_hint,
+        "open_world": tool.open_world_hint,
+    });
+    // A missing hint is distinct from false. Preserve nulls inside schemas.
+    if let serde_json::Value::Object(fields) = &mut info {
+        fields.retain(|_, value| !value.is_null());
+    }
+    lua.return_values(&[lua.from_json("mcp:describe", &info.to_string())?])
 }
 
 fn offer<'a>(lua: &LuaPrelude<'a>, index: &Index, args: &[LuaValue<'a>]) -> Result<(), LuaError> {

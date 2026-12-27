@@ -46,8 +46,12 @@ def reply(request, transport, lifecycle="modern"):
     elif method == "tools/list":
         result = {"tools": [{
             "name": "greet",
+            "title": "Say hello",
             "description": "Greet",
             "inputSchema": {"type": "object", "properties": {}},
+            "outputSchema": {"type": "object", "properties": {"transport": {"type": "string"}}},
+            "annotations": {"readOnlyHint": True, "destructiveHint": False,
+                            "idempotentHint": True, "openWorldHint": False},
         }, {
             "name": "other",
             "description": "A second tool",
@@ -330,6 +334,7 @@ assert(info.instructions == nil and info._meta == nil)
             self.assertFalse((self.root / "starts.txt").exists())
         for topic in (
             "mcp:servers()", "mcp:server(name)", "mcp:tools(server)", "mcp:tool(server, name)",
+            "mcp:describe(server, name)", "input_schema", "output_schema",
             "mcp:offer(", "mcp:offer_dynamic(", "mcp/structured", "structuredContent", "isError",
             "RUNVIL_MCP_CONFIG", "mcpResolvedServers", "runvil.toml", "mcpDeferred",
             MODERN, LEGACY, "2024-11-05", "2 minutes", "5 minutes", "8 MiB",
@@ -378,8 +383,20 @@ assert(mcp:tool("Docs.Team", "Greet") == nil)
 local greet = mcp:tool("Docs.Team", "greet")
 assert(greet.description == "Greet" and greet.parameters.type == "object")
 assert(greet == tools.get(greet.id))
+local info = mcp:describe("Docs.Team", "greet")
+assert(info.name == "greet" and info.server == "Docs.Team" and info.id == greet.id)
+assert(info.title == "Say hello" and info.description == greet.description)
+assert(info.input_schema.type == "object" and info.output_schema.properties.transport.type == "string")
+assert(info.read_only == true and info.destructive == false)
+assert(info.idempotent == true and info.open_world == false)
+info.input_schema.type = "changed"
+assert(mcp:describe(info.server, info.name).input_schema.type == "object")
+local other = mcp:describe("Docs.Team", "other")
+assert(other.title == nil and other.read_only == nil and other.output_schema == nil)
+assert(mcp:describe("demo", "greet") == nil and mcp:describe("Docs.Team", "Greet") == nil)
+assert(not pcall(function() mcp:describe("Docs.Team") end))
 tools.offer(greet)
-return tools.call(greet, {})
+return tools.call(info.id, {})
 ```
 """
         (self.workspace / "client.md").write_text(prompt, encoding="utf8")

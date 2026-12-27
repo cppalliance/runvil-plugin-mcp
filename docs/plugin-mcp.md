@@ -37,6 +37,18 @@ return tools.call(issue, { owner = "example", repo = "project", issue_number = 4
 
 Simple IDs such as `mcp/github__get_issue` still work. For names with punctuation, mixed case or long components, use `mcp:tool` instead of constructing an ID.
 
+## Inspect a tool
+
+Use `mcp:tool` for a Runvil Tool handle. Use `mcp:describe(server, name)` for a fresh Lua table of MCP details from the same frozen catalog. Both return `nil` when the tool is unavailable. Inspection neither calls the server nor offers the tool.
+
+```lua
+local info = mcp:describe("github", "get_issue")
+if not info then return "Issue lookup unavailable" end
+return info.title or info.description
+```
+
+`server` and `name` are the original names. Pass `info.id` to `tools.call` or `tools.offer`. `description` and `input_schema` are always present. `title` and `output_schema` are optional. The hints `read_only`, `destructive`, `idempotent` and `open_world` are each `true`, `false` or `nil` for an unspecified hint. Treat hints as claims, not permission. Changing the table leaves the catalog intact.
+
 ## Inspect a server
 
 `mcp:server(name)` returns a snapshot for a server listed by `mcp:servers()`. It returns `nil` for unavailable servers and recordings made before server details were recorded.
