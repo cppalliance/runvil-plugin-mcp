@@ -541,9 +541,12 @@ fn retry_delay(failures: u32) -> Duration {
 fn mcp_tool_info(namespace: &str, tool: rmcp::model::Tool) -> ToolInfo {
     let name = tool.name.into_owned();
     let annotations = tool.annotations;
-    let title = tool
-        .title
-        .or_else(|| annotations.as_ref().and_then(|a| a.title.clone()));
+    let title = tool.title.filter(|text| !text.is_empty()).or_else(|| {
+        annotations
+            .as_ref()
+            .and_then(|a| a.title.clone())
+            .filter(|text| !text.is_empty())
+    });
     let description = tool
         .description
         .as_deref()
@@ -585,10 +588,11 @@ impl ListingBudget {
         if self.count >= MAX_TOOLS
             || info.name.is_empty()
             || info.name.chars().any(char::is_control)
+            || info.description.is_empty()
+            || info.description.len() > runvil_plugin_sdk::sys::RV_MAX_TOOL_TEXT
             || !info.input_schema.is_object()
             || info.input_schema.get("type").is_some_and(|t| t != "object")
             || info.output_schema.as_ref().is_some_and(|s| !s.is_object())
-            || info.description.len() > runvil_plugin_sdk::sys::RV_MAX_TOOL_TEXT
         {
             return Err("invalid or oversized MCP catalog");
         }
@@ -1344,6 +1348,35 @@ mod tests {
             () = session.listen(service.peer(), STARTUP_DEADLINE), if modern => panic!("subscription ended"),
             () = check => {}
         }
+    }
+
+    #[test]
+    fn empty_title_and_description_fall_back_to_annotation_or_name() {
+        let make = |value: Value| {
+            let tool: rmcp::model::Tool = serde_json::from_value(value).unwrap();
+            mcp_tool_info("demo", tool)
+        };
+        let named = make(json!({
+            "name": "ping",
+            "title": "",
+            "inputSchema": {"type": "object"}
+        }));
+        assert_eq!(named.description, "ping");
+        assert_eq!(named.title, None);
+
+        let annotated = make(json!({
+            "name": "ping",
+            "title": "",
+            "annotations": {"title": "Check health"},
+            "inputSchema": {"type": "object"}
+        }));
+        assert_eq!(annotated.description, "Check health");
+        assert_eq!(annotated.title.as_deref(), Some("Check health"));
+        let mut budget = ListingBudget::default();
+        assert!(budget.accept(&named).is_ok());
+        let mut empty = named;
+        empty.description.clear();
+        assert!(budget.accept(&empty).is_err());
     }
 
     #[test]

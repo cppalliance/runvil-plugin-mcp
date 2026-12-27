@@ -70,6 +70,187 @@ impl Drop for Mcp {
     }
 }
 
+fn valid_namespace(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 256 && !name.chars().any(char::is_control)
+}
+
+struct Credentials {
+    deferred: bool,
+    file_servers: serde_json::Map<String, Value>,
+    resolved_servers: serde_json::Map<String, Value>,
+}
+
+impl Credentials {
+    fn parse(raw: &str) -> Result<Self, Refusal> {
+        use serde::de::DeserializeSeed as _;
+        let mut deserializer = serde_json::Deserializer::from_str(raw);
+        let credentials = CredentialsSeed
+            .deserialize(&mut deserializer)
+            .map_err(|err| Refusal::new(err.to_string()))?;
+        deserializer
+            .end()
+            .map_err(|_| Refusal::new("invalid application configuration"))?;
+        Ok(credentials)
+    }
+}
+
+struct CredentialsSeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for CredentialsSeed {
+    type Value = Credentials;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(CredentialsVisitor)
+    }
+}
+
+struct CredentialsVisitor;
+
+impl<'de> serde::de::Visitor<'de> for CredentialsVisitor {
+    type Value = Credentials;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("application configuration object")
+    }
+
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        let mut deferred = None;
+        let mut file_servers = None;
+        let mut resolved_servers = None;
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "mcpDeferred" => {
+                    if deferred.is_some() {
+                        return Err(serde::de::Error::custom("duplicate mcpDeferred setting"));
+                    }
+                    deferred =
+                        Some(map.next_value::<bool>().map_err(|_| {
+                            serde::de::Error::custom("mcpDeferred must be a boolean")
+                        })?);
+                }
+                "mcpServers" => {
+                    if file_servers.is_some() {
+                        return Err(serde::de::Error::custom("duplicate mcpServers object"));
+                    }
+                    let value = map.next_value_seed(UniqueValue)?;
+                    file_servers = Some(match value {
+                        Value::Null => serde_json::Map::new(),
+                        Value::Object(entries) => entries,
+                        _ => return Err(serde::de::Error::custom("mcpServers requires an object")),
+                    });
+                }
+                "mcpResolvedServers" => {
+                    if resolved_servers.is_some() {
+                        return Err(serde::de::Error::custom(
+                            "duplicate mcpResolvedServers object",
+                        ));
+                    }
+                    let value = map.next_value_seed(UniqueValue)?;
+                    resolved_servers = Some(match value {
+                        Value::Null => serde_json::Map::new(),
+                        Value::Object(entries) => entries,
+                        _ => {
+                            return Err(serde::de::Error::custom(
+                                "mcpResolvedServers requires an object",
+                            ));
+                        }
+                    });
+                }
+                _ => {
+                    // Ignore unrelated application credentials without rejecting
+                    // keys owned by other Plugins.
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(Credentials {
+            deferred: deferred.unwrap_or(false),
+            file_servers: file_servers.unwrap_or_default(),
+            resolved_servers: resolved_servers.unwrap_or_default(),
+        })
+    }
+}
+
+struct UniqueValue;
+
+impl<'de> serde::de::DeserializeSeed<'de> for UniqueValue {
+    type Value = Value;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(UniqueValue)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for UniqueValue {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value with unique object keys")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(Value::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(Value::Number(v.into()))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Value, E> {
+        serde_json::Number::from_f64(v)
+            .map(Value::Number)
+            .ok_or_else(|| E::custom("invalid JSON number"))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(Value::String(v.to_owned()))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Value, E> {
+        Ok(Value::String(v))
+    }
+
+    fn visit_none<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut values = Vec::new();
+        while let Some(value) = seq.next_element_seed(UniqueValue)? {
+            values.push(value);
+        }
+        Ok(Value::Array(values))
+    }
+
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Value, M::Error> {
+        let mut object = serde_json::Map::new();
+        while let Some((key, value)) =
+            map.next_entry_seed(std::marker::PhantomData::<String>, UniqueValue)?
+        {
+            if object.insert(key, value).is_some() {
+                return Err(serde::de::Error::custom(
+                    "duplicate key in MCP configuration",
+                ));
+            }
+        }
+        Ok(Value::Object(object))
+    }
+}
+
 impl Plugin for Mcp {
     const NAME: &'static str = "mcp";
     const VERSION: &'static str = env!("CARGO_PKG_VERSION");
@@ -82,19 +263,11 @@ impl Plugin for Mcp {
     }
 
     fn load_with(credentials: &str) -> Result<Self, Refusal> {
-        let mut document: Value = serde_json::from_str(credentials)
-            .map_err(|_| Refusal::new("invalid application configuration"))?;
-        let deferred = document.get("mcpDeferred") == Some(&Value::Bool(true));
-        let entries = match document.get_mut("mcpServers").map(Value::take) {
-            None | Some(Value::Null) => Default::default(),
-            Some(Value::Object(entries)) => entries,
-            _ => return Err(Refusal::new("mcpServers requires an object")),
-        };
-        let resolved_entries = match document.get_mut("mcpResolvedServers").map(Value::take) {
-            None | Some(Value::Null) => Default::default(),
-            Some(Value::Object(entries)) => entries,
-            _ => return Err(Refusal::new("mcpResolvedServers requires an object")),
-        };
+        let Credentials {
+            deferred,
+            file_servers: entries,
+            resolved_servers: resolved_entries,
+        } = Credentials::parse(credentials)?;
         if entries.len().saturating_add(resolved_entries.len()) > MAX_SERVERS {
             return Err(Refusal::new("too many MCP servers"));
         }
@@ -116,7 +289,7 @@ impl Plugin for Mcp {
             (entry::Source::Resolved, resolved_entries),
         ] {
             for (name, config) in configs {
-                if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
+                if !valid_namespace(&name) {
                     return Err(Refusal::new("invalid MCP namespace"));
                 }
                 if parsed.contains_key(&name) {
@@ -194,8 +367,11 @@ impl Plugin for Mcp {
         self.attach_with("{}")
     }
     fn attach_with(&self, settings: &str) -> Result<Option<Box<dyn PluginHost>>, Refusal> {
-        let settings: Value =
+        let value: Value =
             serde_json::from_str(settings).map_err(|_| Refusal::new("invalid MCP settings"))?;
+        let settings = value
+            .as_object()
+            .ok_or_else(|| Refusal::new("MCP settings require an object"))?;
         let allowed: BTreeSet<String> = match settings.get("servers") {
             Some(names) => serde_json::from_value(names.clone())
                 .map_err(|_| Refusal::new("expected a server list"))?,
@@ -298,8 +474,32 @@ impl RunCatalog {
         self.helpers.iter().any(|helper| helper.name == name)
     }
 
-    // Remote tools take priority at the catalog limits. Restore only the
-    // exact helper definitions present in the recorded tool list.
+    fn matches_helper_contract(actual: &ToolInfo, expected: &ToolInfo) -> bool {
+        actual.name == expected.name
+            && actual.pack.is_none()
+            && actual.wire_name.is_none()
+            && !actual.description.is_empty()
+            && actual.description.len() <= runvil_plugin_sdk::sys::RV_MAX_TOOL_TEXT
+            && actual
+                .title
+                .as_deref()
+                .is_none_or(|t| t.len() <= runvil_plugin_sdk::sys::RV_MAX_TOOL_TEXT)
+            && actual.input_schema == expected.input_schema
+            && actual.output_schema == expected.output_schema
+            && actual.read_only_hint == expected.read_only_hint
+            && actual.destructive_hint == expected.destructive_hint
+            && actual.idempotent_hint == expected.idempotent_hint
+            && actual.open_world_hint == expected.open_world_hint
+            && actual.structured_output == expected.structured_output
+            && actual.survives_stop == expected.survives_stop
+            && actual.observe_replay == expected.observe_replay
+            && actual.describes_tools == expected.describes_tools
+            && actual.model_only_call == expected.model_only_call
+            && actual.changes_files == expected.changes_files
+    }
+
+    // Remote tools take priority at the catalog limits. On restore, match
+    // helpers by contract (ignoring prose changes) and keep the recorded info.
     fn add_helpers(&mut self, recorded: Option<Vec<ToolInfo>>) -> Result<(), Refusal> {
         let mut definitions = Vec::new();
         if !self.routes.is_empty() {
@@ -311,24 +511,45 @@ impl RunCatalog {
                 definitions.push(structured::task_definition());
             }
         }
-        for definition in definitions {
-            if recorded
-                .as_ref()
-                .is_some_and(|tools| !tools.contains(&definition))
-            {
-                continue;
+        let mut remaining = match recorded {
+            Some(tools) => {
+                let mut map = BTreeMap::new();
+                for tool in tools {
+                    if map.insert(tool.name.clone(), tool).is_some() {
+                        return Err(invalid());
+                    }
+                }
+                Some(map)
             }
-            let size = serde_json::to_vec(&definition)
-                .map_err(|_| invalid())?
-                .len();
+            None => None,
+        };
+        for definition in definitions {
+            let chosen = match &mut remaining {
+                Some(tools) => {
+                    let Some(tool) = tools.remove(&definition.name) else {
+                        continue;
+                    };
+                    if !Self::matches_helper_contract(&tool, &definition) {
+                        return Err(invalid());
+                    }
+                    tool
+                }
+                None => definition,
+            };
+            let size = serde_json::to_vec(&chosen).map_err(|_| invalid())?.len();
+            if size > runvil_plugin_sdk::sys::RV_MAX_TOOL_JSON - 128 {
+                return Err(invalid());
+            }
             if self.routes.len() + self.helpers.len() < MAX_RUN_TOOLS
                 && self.bytes + size <= MAX_RUN_BYTES
             {
                 self.bytes += size;
-                self.helpers.push(definition);
+                self.helpers.push(chosen);
+            } else if remaining.is_some() {
+                return Err(invalid());
             }
         }
-        if recorded.is_some_and(|tools| tools.len() != self.helpers.len()) {
+        if remaining.is_some_and(|tools| !tools.is_empty()) {
             return Err(invalid());
         }
         Ok(())
@@ -544,9 +765,7 @@ impl Access {
     }
 
     fn validate_target(&self, namespace: &str, identity: &str) -> Result<(), Refusal> {
-        if namespace.is_empty()
-            || namespace.len() > 256
-            || namespace.chars().any(char::is_control)
+        if !valid_namespace(namespace)
             || identity.len() != 64
             || !identity.bytes().all(|byte| byte.is_ascii_hexdigit())
             || (!self.inherit_offline && !self.allowed.contains(namespace))

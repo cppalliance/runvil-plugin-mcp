@@ -157,7 +157,109 @@ fn zero_tool_targets_are_bound_to_permissions_and_exact_script_helpers() {
     assert!(restore("{}", rows.clone(), forged).is_err());
     let mut doubled = helpers.clone();
     doubled.push(helpers[0].clone());
-    assert!(restore("{}", rows, doubled).is_err());
+    assert!(restore("{}", rows.clone(), doubled).is_err());
+    // Reworded helper prose must not break replay; schema or flag changes must.
+    let mut reworded = helpers.clone();
+    reworded[0].description = "Older wording from a prior plugin release.".into();
+    assert_eq!(restore("{}", rows.clone(), reworded.clone()).unwrap(), rows);
+    let restored_pack = catalog_for(&plugin, "{}");
+    runtime
+        .block_on(
+            restored_pack
+                .prepare(Preparation::Restore {
+                    tools: reworded.clone(),
+                    metadata: rows.clone(),
+                })
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        restored_pack
+            .tools()
+            .into_iter()
+            .find(|t| t.name == reworded[0].name)
+            .unwrap()
+            .description,
+        "Older wording from a prior plugin release."
+    );
+    let mut empty_desc = helpers.clone();
+    empty_desc[0].description.clear();
+    assert!(restore("{}", rows.clone(), empty_desc).is_err());
+    let mut changed_schema = helpers.clone();
+    changed_schema[0].input_schema = json!({"type":"object"});
+    assert!(restore("{}", rows.clone(), changed_schema).is_err());
+    let mut flipped_flag = helpers;
+    flipped_flag[0].structured_output = true;
+    assert!(restore("{}", rows, flipped_flag).is_err());
+}
+
+#[test]
+fn settings_and_credentials_reject_malformed_types_and_duplicate_keys() {
+    let plugin =
+        Mcp::load_with(r#"{"mcpServers":{"demo":{"url":"https://example.test/mcp"}}}"#).unwrap();
+    for bad in ["[]", "null", "true", "42", r#""demo""#] {
+        assert!(
+            plugin.attach_with(bad).is_err(),
+            "expected refusal for {bad}"
+        );
+    }
+    assert!(plugin.attach_with("{}").is_ok());
+    assert!(plugin.attach_with(r#"{"servers":[]}"#).is_ok());
+
+    for bad in [
+        r#"{"mcpDeferred":"true"}"#,
+        r#"{"mcpDeferred":null}"#,
+        r#"{"mcpDeferred":1}"#,
+        r#"{"mcpDeferred":false,"mcpDeferred":true}"#,
+        r#"{"mcpServers":{},"mcpServers":{}}"#,
+        r#"{"mcpResolvedServers":{},"mcpResolvedServers":{}}"#,
+        r#"{"mcpServers":{"demo":{"url":"https://a.test"},"demo":{"url":"https://b.test"}}}"#,
+        r#"{"mcpResolvedServers":{"demo":{"url":"https://a.test"},"demo":{"url":"https://b.test"}}}"#,
+        r#"{"mcpServers":{"demo":{"url":"https://a.test","headers":{"Authorization":"a","Authorization":"b"}}}}"#,
+    ] {
+        assert!(Mcp::load_with(bad).is_err(), "expected refusal for {bad}");
+    }
+    // Unrelated plugin sections may contain keys MCP does not inspect.
+    assert!(Mcp::load_with(r#"{"other":{"x":1,"x":2},"mcpDeferred":true}"#).is_ok());
+}
+
+#[test]
+fn namespace_boundaries_match_between_load_and_restore() {
+    let max = "a".repeat(256);
+    let over = "a".repeat(257);
+    assert!(valid_namespace(&max));
+    assert!(!valid_namespace(&over));
+    assert!(!valid_namespace(""));
+    assert!(!valid_namespace("bad\nname"));
+    let plugin = Mcp::load().unwrap();
+    let access = Access {
+        servers: plugin.servers.clone(),
+        allowed: BTreeSet::new(),
+        inherit_offline: true,
+    };
+    let identity = "a".repeat(64);
+    assert!(access.validate_target(&max, &identity).is_ok());
+    for bad in ["", &over, "bad\nname"] {
+        assert!(access.validate_target(bad, &identity).is_err());
+        let config = json!({"mcpServers":{(bad):{"url":"https://example.test/mcp"}}});
+        assert!(Mcp::load_with(&config.to_string()).is_err());
+    }
+}
+
+#[test]
+fn empty_tool_description_is_rejected_on_restore() {
+    let mut empty = tool();
+    empty.description.clear();
+    let plugin = Mcp::load().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let pack = catalog_for(&plugin, "{}");
+    assert!(
+        runtime
+            .block_on(pack.prepare(restore(empty, "greet")).unwrap())
+            .is_err()
+    );
 }
 
 #[test]
