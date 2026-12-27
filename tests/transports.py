@@ -361,10 +361,12 @@ def http_server(lifecycle="modern", *, persistent=False):
             thread.join()
 
 
-ROOT = Path(__file__).resolve().parents[2]
-AGENT = ROOT / "runvil-agent/target/debug" / ("runvil.exe" if os.name == "nt" else "runvil")
-LINKED_CANDIDATE = os.environ.get("RUNVIL_TEST_LINKED_AGENT")
-LIB = ROOT / "runvil-plugin-mcp/target/debug" / {
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_AGENT = ROOT.parent / "runvil-agent/target/debug" / ("runvil.exe" if os.name == "nt" else "runvil")
+BASELINE_AGENT = Path(os.environ.get("RUNVIL_TEST_BASELINE_AGENT", DEFAULT_AGENT)).resolve()
+LINKED_CANDIDATE = (Path(os.environ["RUNVIL_TEST_LINKED_AGENT"]).resolve()
+                    if os.environ.get("RUNVIL_TEST_LINKED_AGENT") else None)
+LIB = ROOT / "target/debug" / {
     "win32": "plugin_mcp_client.dll",
     "darwin": "libplugin_mcp_client.dylib",
 }.get(sys.platform, "libplugin_mcp_client.so")
@@ -388,7 +390,10 @@ return tools.call("mcp/demo__greet", {}) .. tools.call("mcp/remote__greet", {})
 
 
 class Transports(unittest.TestCase):
-    def invoke(self, *args, success=True, agent=AGENT):
+    def invoke(self, *args, success=True, agent=None):
+        # The baseline loads the exported library. Linked calls use the candidate.
+        if agent is None:
+            agent = BASELINE_AGENT if "--plugin" in args else LINKED_CANDIDATE or BASELINE_AGENT
         result = subprocess.run(
             [agent, *args, "--no-keyring", "--no-user-plugins", "--no-system-plugins"],
             cwd=self.root, env=self.env, capture_output=True, text=True, timeout=35,
@@ -455,7 +460,7 @@ class Transports(unittest.TestCase):
 
     def exercise(self, *options, lifecycle="modern"):
         args = ["--workspace", "prompts", "--journal", "runs.db", *options]
-        if options:
+        if options or LINKED_CANDIDATE:
             version = MODERN if lifecycle == "modern" else "2024-11-05"
             inspect = f"""local info = mcp:server("demo")
 assert(info.name == "stdio" and info.version == "1" and info.tool_count == 2)
@@ -498,7 +503,7 @@ assert(tools.call("mcp/instructions", {{server="demo"}}) == "{'fixture-private-i
         ).stdout
 
     def example(self, contains):
-        manual = self.help_text(AGENT, "--plugin", LIB, "--no-default-plugins")
+        manual = self.help_text(BASELINE_AGENT, "--plugin", LIB, "--no-default-plugins")
         matches = [block.split("```")[0] for block in manual.split("```lua\n")[1:]
                    if contains in block.split("```")[0]]
         self.assertEqual(len(matches), 1, contains)
@@ -665,7 +670,7 @@ return result.values[1]
     def test_dynamic_help_comes_from_the_exported_plugin(self):
         with http_server() as server:
             self.configure(server)
-            help_text = self.help_text(AGENT, "--plugin", LIB, "--no-default-plugins")
+            help_text = self.help_text(BASELINE_AGENT, "--plugin", LIB, "--no-default-plugins")
             self.assertEqual(server.methods, [])
             self.assertFalse((self.root / "starts.txt").exists())
         for topic in (
@@ -825,10 +830,10 @@ return err.message .. " " .. tools.call("mcp/remote__other")
 
     @unittest.skipUnless(LINKED_CANDIDATE, "set RUNVIL_TEST_LINKED_AGENT for the upgrade check")
     def test_linked_upgrade_preserves_recordings_and_matches_exported_help(self):
-        candidate = Path(LINKED_CANDIDATE).resolve(strict=True)
+        self.assertFalse(BASELINE_AGENT.samefile(LINKED_CANDIDATE), "upgrade requires two Agent builds")
         self.assertEqual(
-            self.help_text(candidate, "--no-user-plugins", "--no-system-plugins"),
-            self.help_text(AGENT, "--plugin", LIB, "--no-default-plugins"),
+            self.help_text(LINKED_CANDIDATE, "--no-user-plugins", "--no-system-plugins"),
+            self.help_text(BASELINE_AGENT, "--plugin", LIB, "--no-default-plugins"),
         )
         # An older linked plugin sees the original calls. The candidate can
         # inspect the restored routes, but must not invent new recorded tools.
@@ -847,10 +852,10 @@ end
         args = ["--workspace", "prompts", "--journal", "upgrade.db"]
         with http_server() as server:
             self.configure(server)
-            original = self.invoke("client.md", *args)
+            original = self.invoke("client.md", *args, agent=BASELINE_AGENT)
             self.assertIn("hello from stdiohello from http", original.splitlines())
         self.config.unlink()
-        replay = self.invoke("replay", "1", *args, "--offline", agent=candidate)
+        replay = self.invoke("replay", "1", *args, "--offline", agent=LINKED_CANDIDATE)
         self.assertIn("hello from stdiohello from http", replay.splitlines())
         self.assertEqual((self.root / "starts.txt").read_text(), "start\n")
 

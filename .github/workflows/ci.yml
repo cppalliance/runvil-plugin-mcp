@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            binary: runvil
+          - os: windows-latest
+            binary: runvil.exe
+    defaults:
+      run:
+        shell: bash
+        working-directory: runvil-plugin-mcp
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: runvil-plugin-mcp
+          persist-credentials: false
+      - name: Check out the Agent replay baseline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: cppalliance/runvil-agent
+          ref: d5511f361c9633f4f31a40d5bf039ca49f60ab7f
+          path: runvil-agent
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            runvil-plugin-mcp
+            runvil-agent
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Lint linked and exported builds
+        run: |
+          cargo clippy --locked --workspace --all-targets --no-default-features -- -D warnings
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Build documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --workspace --no-deps --all-features
+      - name: Test linked and exported builds
+        run: |
+          cargo test --locked --workspace --no-default-features --all-targets
+          cargo test --locked --workspace --all-features --all-targets
+      - name: Test documentation examples
+        run: cargo test --locked --workspace --all-features --doc
+      # Both feature modes write to the same library path. Build the export last.
+      - name: Build the shared library
+        run: cargo build --locked --workspace --all-features
+
+      - name: Build and preserve the original Agent
+        working-directory: runvil-agent
+        run: |
+          cargo build --locked --bin runvil
+          cp target/debug/${{ matrix.binary }} target/debug/baseline-${{ matrix.binary }}
+      - name: Link this checkout into the same Agent
+        working-directory: runvil-agent
+        run: |
+          config=../runvil-plugin-mcp/.github/linked-agent.toml
+          # Resolve the path patch in the disposable Agent lockfile and show its source.
+          cargo tree --config "$config" --invert plugin-mcp-client --depth 1
+          cargo build --config "$config" --locked --bin runvil
+      - name: Test stdio, HTTP, model offers and offline upgrades
+        env:
+          RUNVIL_TEST_BASELINE_AGENT: ../runvil-agent/target/debug/baseline-${{ matrix.binary }}
+          RUNVIL_TEST_LINKED_AGENT: ../runvil-agent/target/debug/${{ matrix.binary }}
+        run: python tests/transports.py -v
+
+  ci-green:
+    needs: verify
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require both platforms to pass
+        run: test "${{ needs.verify.result }}" = success
