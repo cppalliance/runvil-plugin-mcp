@@ -14,13 +14,58 @@ import unittest
 
 MODERN = "2026-07-28"
 LEGACY = "2025-11-25"
+TASKS = "io.modelcontextprotocol/tasks"
+PRIVATE_TASK = "fixture-private-task-identifier"
 SCRIPT_HELPERS = (
     "structured", "instructions", "resources", "resource_templates", "read_resource",
-    "prompts", "get_prompt", "complete",
+    "prompts", "get_prompt", "complete", "task",
 )
 
 
-def reply(request, transport, lifecycle="modern"):
+def allows_tasks(request):
+    meta = request.get("params", {}).get("_meta", {})
+    caps = meta.get("io.modelcontextprotocol/clientCapabilities", {})
+    return caps.get("extensions", {}).get(TASKS) == {}
+
+
+class Tasks:
+    def __init__(self):
+        self.polls = 0
+        self.mode = "complete"
+
+    def respond(self, request, transport):
+        method = request["method"]
+        state = {
+            "taskId": PRIVATE_TASK, "status": "working", "ttlMs": 60000, "pollIntervalMs": 100,
+            "createdAt": "2026-12-26T00:00:00Z", "lastUpdatedAt": "2026-12-26T00:00:01Z",
+        }
+        if method == "tools/call":
+            self.mode = request["params"]["arguments"].get("mode", "complete")
+            self.polls = 0
+            if self.mode.startswith("seed_"):
+                state["status"] = self.mode.removeprefix("seed_")
+            if self.mode == "timeout":
+                state["pollIntervalMs"] = 5000
+            return dict(state, resultType="task")
+        if method == "tasks/cancel":
+            return {"resultType": "complete"}
+        self.polls += 1
+        if self.mode == "failed":
+            return dict(state, status="failed", error={"code": -32603, "message": PRIVATE_TASK})
+        if self.mode == "cancelled":
+            return dict(state, status="cancelled")
+        if self.mode == "mismatch":
+            return dict(state, taskId="different-task")
+        if self.polls == 1:
+            return dict(state, pollIntervalMs=150)
+        text = PRIVATE_TASK if self.mode == "echo" else f"task via {transport}"
+        return dict(state, status="completed", result={
+            "resultType": "complete", "content": [{"type": "text", "text": text}],
+            "structuredContent": {"transport": transport}, "_meta": {"private": PRIVATE_TASK},
+        })
+
+
+def reply(request, transport, lifecycle="modern", tasks=None):
     if "id" not in request:
         return None
     method = request["method"]
@@ -34,7 +79,7 @@ def reply(request, transport, lifecycle="modern"):
         result = {
             "resultType": "complete",
             "supportedVersions": [MODERN],
-            "capabilities": {"tools": {}, "resources": {}},
+            "capabilities": {"tools": {}, "resources": {}, "extensions": {TASKS: {}}},
             "_meta": {"io.modelcontextprotocol/serverInfo": {"name": transport, "version": "1"}},
             "instructions": "fixture-private-instructions",
             "ttlMs": 0,
@@ -61,6 +106,10 @@ def reply(request, transport, lifecycle="modern"):
             "description": "A second tool",
             "inputSchema": {"type": "object", "properties": {}},
         }]}
+    elif method in ("tasks/get", "tasks/cancel") or (
+        method == "tools/call" and allows_tasks(request) and request["params"]["name"] == "greet"
+    ):
+        result = tasks.respond(request, transport)
     elif method == "tools/call":
         assert request["params"]["name"] in ("greet", "other")
         result = {"content": [{"type": "text", "text": f"hello from {transport}"}]}
@@ -122,7 +171,7 @@ def reply(request, transport, lifecycle="modern"):
     else:
         result = {}
     if lifecycle == "modern":
-        result["resultType"] = "complete"
+        result.setdefault("resultType", "complete")
         if method in ("tools/list", "resources/list", "resources/templates/list", "resources/read", "prompts/list"):
             result.update(ttlMs=0, cacheScope="private")
     return {"jsonrpc": "2.0", "id": request["id"], "result": result}
@@ -133,11 +182,12 @@ def serve_stdio(lifecycle="modern"):
     assert os.environ["TOKEN"] == "only-the-child"
     with open("starts.txt", "a", encoding="ascii") as log:
         log.write("start\n")
+    tasks = Tasks()
     for line in sys.stdin:
         request = json.loads(line)
         with open("stdio-requests.jsonl", "a", encoding="ascii") as log:
             log.write(json.dumps(request) + "\n")
-        response = reply(request, "stdio", lifecycle)
+        response = reply(request, "stdio", lifecycle, tasks)
         if response:
             print(json.dumps(response), flush=True)
 
@@ -203,13 +253,18 @@ class Handler(BaseHTTPRequestHandler):
             self.server.stall_once = None
             self.server.stop.wait(timeout=8)
             return
+        if request["method"] == "tasks/cancel":
+            self.server.task_cancelled.set()
+        if request["method"] == "tools/call" and self.server.tasks.mode in ("mismatch", "timeout", "seed_input_required"):
+            self.server.task_cancelled.wait(timeout=0.5)
         if request["method"] == self.server.challenge_method:
             self.send_response(401)
             self.send_header("WWW-Authenticate", 'Bearer realm="fixture-private-realm"')
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        response = reply(request, "http", "legacy" if self.server.legacy_version else self.server.lifecycle)
+        response = reply(request, "http", "legacy" if self.server.legacy_version else self.server.lifecycle,
+                         self.server.tasks)
         if request["method"] in ("server/discover", "initialize") and "result" in response:
             if self.server.capabilities is not None:
                 response["result"]["capabilities"] = self.server.capabilities
@@ -251,6 +306,8 @@ def http_server(lifecycle="modern", *, persistent=False):
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
         server.connections = []
         server.lifecycle = lifecycle
+        server.tasks = Tasks()
+        server.task_cancelled = threading.Event()
         server.capabilities = None
         server.repeat_cursor = False
         server.methods = []
@@ -311,6 +368,7 @@ class Transports(unittest.TestCase):
         output = result.stdout + result.stderr
         self.assertNotIn("server-secret", output)
         self.assertNotIn("only-the-child", output)
+        self.assertNotIn(PRIVATE_TASK, output)
         self.assertEqual(result.returncode == 0, success, output)
         return output
 
@@ -356,6 +414,7 @@ class Transports(unittest.TestCase):
         self.assertEqual(methods.count("tools/list"), 1)
         self.assertEqual(methods.count("tools/call"), 1)
         for request in requests:
+            self.assertFalse(allows_tasks(request))
             if "id" not in request:
                 continue
             meta = request.get("params", {}).get("_meta", {})
@@ -641,6 +700,87 @@ return tools.call("mcp/demo__greet")
             self.assertIn("hello from stdio", answer)
             self.assertEqual(server.methods.count("resources/list"), 1)
             self.assertEqual(server.methods.count("tools/call"), 2)
+
+    def test_documented_task_example_uses_stdio_and_replays_offline(self):
+        self.script(self.example('tools.call("mcp/task"'))
+        args = ["--workspace", "prompts", "--journal", "tasks.db", "--plugin", LIB]
+        with http_server() as server:
+            self.configure(server)
+            self.assertIn("task via stdio", self.invoke("client.md", *args))
+            requests = [json.loads(line) for line in
+                        (self.root / "stdio-requests.jsonl").read_text(encoding="ascii").splitlines()]
+            self.assertEqual([r["method"] for r in requests], [
+                "server/discover", "tools/list", "tools/call", "tasks/get", "tasks/get",
+            ])
+            self.assertTrue(all(allows_tasks(r) for r in requests[2:]))
+            self.assertNotIn(PRIVATE_TASK.encode(), (self.root / "tasks.db").read_bytes())
+        self.config.unlink()
+        self.assertIn("task via stdio", self.invoke("replay", "1", *args, "--offline"))
+        self.assertEqual((self.root / "starts.txt").read_text(), "start\n")
+
+    def test_tasks_are_opt_in_on_each_http_request(self):
+        self.script("""\
+local deferred = tools.call("mcp/task", {server="remote",tool="greet",arguments={mode="complete"}})
+assert(deferred.structuredContent.transport == "http" and deferred.text == "task via http")
+local immediate = tools.call("mcp/task", {server="remote",tool="other"})
+assert(immediate.text == "hello from http")
+return tools.call("mcp/remote__greet")
+""")
+        with http_server() as server:
+            self.configure(server)
+            self.assertIn("hello from http", self.invoke("client.md", "--workspace", "prompts", "--plugin", LIB))
+            self.assertEqual(server.methods, ["server/discover", "tools/list", "tools/call",
+                                              "tasks/get", "tasks/get", "tools/call", "tools/call"])
+            self.assertEqual([allows_tasks(r) for r in server.requests],
+                             [False, False, True, True, True, True, False])
+            for i in (3, 4):
+                self.assertEqual(server.requests[i]["params"]["taskId"], PRIVATE_TASK)
+                self.assertEqual(server.mcp_headers[i]["mcp-name"], PRIVATE_TASK)
+
+    def test_tasks_require_compatible_server_and_script(self):
+        self.script("""\
+assert(not mcp:server("remote").capabilities.tasks)
+assert(not pcall(tools.call, "mcp/task", {server="remote", tool="greet"}))
+return "unsupported"
+""")
+        for capabilities in ({"tools": {}}, {"tools": {}, "extensions": {TASKS: {"revision": "unknown"}}}):
+            with self.subTest(capabilities=capabilities), http_server() as server:
+                server.capabilities = capabilities
+                self.configure(server)
+                self.assertIn("unsupported", self.invoke("client.md", "--workspace", "prompts", "--plugin", LIB))
+                self.assertEqual(server.methods, ["server/discover", "tools/list"])
+
+    def test_task_errors_do_not_resubmit_or_leak_handles(self):
+        reasons = {
+            "failed": "task failed", "cancelled": "task was cancelled",
+            "echo": "private task identifier", "timeout": "within 1 second",
+            "mismatch": "did not match", "seed_failed": "task failed",
+            "seed_cancelled": "task was cancelled", "seed_input_required": "interactive input",
+        }
+        for mode, reason in reasons.items():
+            with self.subTest(mode=mode), http_server() as server:
+                self.configure(server, callTimeout=1, maxConcurrentCalls=1)
+                self.script(f"""\
+local ok, err = pcall(tools.call, "mcp/task", {{server="remote",tool="greet",arguments={{mode="{mode}"}}}})
+assert(not ok)
+return err.message .. " " .. tools.call("mcp/remote__other")
+""")
+                journal = f"{mode}.db"
+                answer = self.invoke("client.md", "--workspace", "prompts", "--plugin", LIB,
+                                     "--journal", journal)
+                self.assertIn(reason, answer)
+                self.assertNotIn(PRIVATE_TASK.encode(), (self.root / journal).read_bytes())
+                self.assertIn("hello from http", answer)
+                calls = [r["params"]["name"] for r in server.requests if r["method"] == "tools/call"]
+                self.assertEqual(calls, ["greet", "other"])
+                if mode.startswith("seed_"):
+                    self.assertNotIn("tasks/get", server.methods)
+                self.assertEqual(server.methods.count("tasks/cancel"),
+                                 int(mode in ("timeout", "mismatch", "seed_input_required")))
+                for r in server.requests:
+                    if r["method"] == "tasks/cancel":
+                        self.assertTrue(allows_tasks(r))
+                        self.assertEqual(r["params"]["taskId"], PRIVATE_TASK)
 
     @unittest.skipUnless(LINKED_CANDIDATE, "set RUNVIL_TEST_LINKED_AGENT for the upgrade check")
     def test_linked_upgrade_preserves_recordings_and_matches_exported_help(self):

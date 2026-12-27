@@ -8,6 +8,20 @@ use serde::Deserialize;
 use serde_json::json;
 
 pub(super) const NAME: &str = "structured";
+pub(super) const TASK: &str = "task";
+
+pub(super) fn is_helper(name: &str) -> bool {
+    matches!(name, NAME | TASK)
+}
+
+pub(super) fn task_definition() -> ToolInfo {
+    let mut tool = definition();
+    tool.name = TASK.to_owned();
+    tool.description =
+        "Call an MCP tool from Lua, poll a deferred answer and return text and structuredContent."
+            .to_owned();
+    tool
+}
 
 pub(super) fn definition() -> ToolInfo {
     ToolInfo::new(
@@ -39,9 +53,10 @@ struct Request {
 pub(super) fn resolve<'a>(
     snapshot: &'a RunCatalog,
     caller: Caller,
+    helper: &str,
     args: &str,
 ) -> Result<(&'a Route, JsonObject), ToolError> {
-    if !matches!(caller, Caller::Script) || !snapshot.has_helper(NAME) {
+    if !matches!(caller, Caller::Script) || !snapshot.has_helper(helper) {
         return Err(ToolError::new(
             ToolErrorKind::Backend,
             "structured MCP calls require Lua",
@@ -61,6 +76,17 @@ pub(super) fn resolve<'a>(
                 "unknown or unavailable MCP namespace or tool",
             )
         })?;
+    if helper == TASK
+        && !snapshot
+            .profiles
+            .get(&route.namespace)
+            .is_some_and(|p| p.tasks())
+    {
+        return Err(ToolError::new(
+            ToolErrorKind::InvalidArguments,
+            "the selected MCP server does not support this Tasks extension",
+        ));
+    }
     Ok((route, request.arguments))
 }
 
@@ -80,9 +106,12 @@ mod tests {
             .unwrap();
         catalog.add_helpers(None).unwrap();
         let valid = r#"{"server":"demo","tool":"greet"}"#;
-        assert!(resolve(&catalog, Caller::Model, valid).is_err());
+        assert!(resolve(&catalog, Caller::Model, NAME, valid).is_err());
+        catalog.helpers.push(task_definition());
+        assert!(resolve(&catalog, Caller::Model, TASK, valid).is_err());
+        assert!(resolve(&catalog, Caller::Script, TASK, valid).is_err());
         assert!(
-            resolve(&catalog, Caller::Script, valid)
+            resolve(&catalog, Caller::Script, NAME, valid)
                 .unwrap()
                 .1
                 .is_empty()
@@ -92,7 +121,7 @@ mod tests {
             r#"{"server":"demo","tool":"structured"}"#,
             r#"{"server":"demo","tool":"greet","arguments":[]}"#,
         ] {
-            assert!(resolve(&catalog, Caller::Script, invalid).is_err());
+            assert!(resolve(&catalog, Caller::Script, NAME, invalid).is_err());
         }
     }
 }

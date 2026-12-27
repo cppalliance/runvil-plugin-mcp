@@ -307,6 +307,9 @@ impl RunCatalog {
         }
         if !self.targets.is_empty() {
             definitions.extend(script::definitions());
+            if !self.routes.is_empty() && self.profiles.values().any(Profile::tasks) {
+                definitions.push(structured::task_definition());
+            }
         }
         for definition in definitions {
             if recorded
@@ -471,7 +474,7 @@ impl Access {
         }
         let (helpers, tools): (Vec<_>, Vec<_>) = tools
             .into_iter()
-            .partition(|t| t.name == structured::NAME || script::is_helper(&t.name));
+            .partition(|t| structured::is_helper(&t.name) || script::is_helper(&t.name));
         if metadata.as_object().ok_or_else(invalid)?.len()
             != tools.len()
                 + usize::from(profiles.is_some())
@@ -656,9 +659,16 @@ impl Pack for Catalog {
                     .await
                     .map(ToolOutput::untrusted);
             }
-            let (route, args, format) = if call.tool() == structured::NAME {
-                let (route, args) = structured::resolve(snapshot, call.caller(), call.arguments())?;
-                (route, args, server::Format::Structured)
+            let task = call.tool() == structured::TASK;
+            let (route, args, format) = if structured::is_helper(call.tool()) {
+                let (route, args) =
+                    structured::resolve(snapshot, call.caller(), call.tool(), call.arguments())?;
+                let format = if task {
+                    server::Format::Task
+                } else {
+                    server::Format::Structured
+                };
+                (route, args, format)
             } else {
                 let route = snapshot.routes.get(call.tool()).ok_or_else(unavailable)?;
                 let args = serde_json::from_str(call.arguments()).map_err(|_| {
@@ -672,6 +682,14 @@ impl Pack for Catalog {
             let dispatch = self
                 .access
                 .dispatch(&route.namespace, &route.identity, |ready| {
+                    if task
+                        && !ready
+                            .peer
+                            .peer_info()
+                            .is_some_and(|info| profile::supports_tasks(&info))
+                    {
+                        return false;
+                    }
                     ready
                         .catalog
                         .get(&route.name)

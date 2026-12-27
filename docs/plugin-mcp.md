@@ -60,7 +60,7 @@ if info then
 end
 ```
 
-`protocol_version` is the negotiated revision. The server's own `name` and `version` are optional display labels, distinct from the configured namespace. `capabilities` contains booleans for `tools`, `list_changed`, `resources`, `prompts` and `completions`. These describe what the server advertises. They do not grant access or add model tools. Inspection uses recorded facts, not a live health check.
+`protocol_version` is the negotiated revision. The server's own `name` and `version` are optional display labels, distinct from the configured namespace. `capabilities` contains booleans for `tools`, `list_changed`, `resources`, `prompts`, `completions` and `tasks`. The `tasks` flag reports support for the modern Tasks extension and can be `nil` in older recordings. These flags do not grant access or add model tools. Inspection uses recorded facts, not a live health check.
 
 ## Read server instructions
 
@@ -165,6 +165,23 @@ return result.text
 Treat descriptions, annotations and results as external data. The plugin marks tool output untrusted. Lua receives the text verbatim. Read-only and idempotent hints describe a server's claims, not permission to call it.
 
 Catch a failed direct call with `pcall` when the script can recover. Invalid parameters mean the caller should check `tool.parameters`. For an authorization challenge, check the server credentials and granted permissions. A server's `isError` result raises a tool error with the server's text; protocol errors use client-written messages.
+
+## Wait for a long-running tool
+
+Use the Lua-only `mcp/task` helper to accept either an immediate answer or a deferred task from a modern server. The server decides which to return. For example, if the configured `demo` server publishes `greet`:
+
+```lua
+local server = mcp:server("demo")
+if not server or not server.capabilities.tasks or not tools.get("mcp/task") then
+    return "Tasks unavailable"
+end
+local result = tools.call("mcp/task", { server = "demo", tool = "greet" })
+return result.text
+```
+
+Pass `arguments` as with `mcp/structured`. The result has the same `text` and optional `structuredContent` fields. Ordinary calls and model offers keep their existing behavior. The helper opts in to `io.modelcontextprotocol/tasks` only for this operation. It submits once, polls `tasks/get` using the server's latest interval (minimum 100 ms, default 1 second), and holds one concurrency slot and one `callTimeout` budget throughout.
+
+The task ID stays inside the live exchange. Replay uses the recorded answer rather than submitting or polling again. A stopped process cannot resume a pending task through this helper. Failed, cancelled or interactive tasks raise a tool error. On timeout or abandonment with a known active task, the client makes a best-effort `tasks/cancel` request. Cancellation is not a rollback. Check remote state before repeating a write.
 
 ## Configure and select servers
 

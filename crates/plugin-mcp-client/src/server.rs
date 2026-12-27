@@ -1,6 +1,8 @@
 //! One configured server: its connection task, HTTP transport guard, state,
 //! the tools it listed, and the `tools/call` requests that go to it.
 
+mod task;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::future::Future;
@@ -409,9 +411,13 @@ impl StreamableHttpClient for HttpClient {
         message: ClientJsonRpcMessage,
         session_id: Option<Arc<str>>,
         auth_header: Option<String>,
-        custom_headers: HashMap<HeaderName, HeaderValue>,
+        mut custom_headers: HashMap<HeaderName, HeaderValue>,
         limits: StreamableHttpResponseLimits,
     ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        // RMCP routes task polls and cancellation with the private ID in Mcp-Name.
+        if let Some(name) = custom_headers.get_mut(&HeaderName::from_static("mcp-name")) {
+            name.set_sensitive(true);
+        }
         self.run_guarded(self.inner.post_message_with_response_limits(
             uri,
             message,
@@ -875,6 +881,7 @@ pub(super) fn make_service_error(error: &ServiceError) -> Error {
 pub(crate) enum Format {
     Text,
     Structured,
+    Task,
 }
 
 fn output(response: Result<ServerResult, ServiceError>, format: Format) -> Result<String, Error> {
@@ -891,8 +898,14 @@ fn output(response: Result<ServerResult, ServiceError>, format: Format) -> Resul
 /// with blank lines (or `structured_content` when `content` is empty). An
 /// `is_error` result becomes a backend error that carries the server's text.
 fn render(result: CallToolResult, format: Format) -> Result<String, Error> {
-    let failed = result.is_error == Some(true);
-    let text = if result.content.is_empty() && (failed || matches!(format, Format::Text)) {
+    let text = render_text(&result, format);
+    render_answer(result, text, format)
+}
+
+fn render_text(result: &CallToolResult, format: Format) -> String {
+    if result.content.is_empty()
+        && (result.is_error == Some(true) || matches!(format, Format::Text))
+    {
         result
             .structured_content
             .as_ref()
@@ -930,8 +943,11 @@ fn render(result: CallToolResult, format: Format) -> Result<String, Error> {
             }
         }
         out
-    };
-    if failed {
+    }
+}
+
+fn render_answer(result: CallToolResult, text: String, format: Format) -> Result<String, Error> {
+    if result.is_error == Some(true) {
         let message = if text.trim().is_empty() {
             "the MCP tool reported an error and gave no text".to_owned()
         } else {
@@ -941,7 +957,7 @@ fn render(result: CallToolResult, format: Format) -> Result<String, Error> {
     }
     match format {
         Format::Text => Ok(text),
-        Format::Structured => {
+        Format::Structured | Format::Task => {
             let mut fields = JsonObject::new();
             fields.insert("text".into(), Value::String(text));
             if let Some(data) = result.structured_content {
@@ -989,6 +1005,21 @@ impl Drop for CancelOnDrop {
     }
 }
 
+async fn request(
+    peer: &Peer<RoleClient>,
+    message: ClientRequest,
+    options: PeerRequestOptions,
+) -> Result<ServerResult, ServiceError> {
+    let handle = peer.send_cancellable_request(message, options).await?;
+    let mut guard = CancelOnDrop {
+        armed: Some((handle.peer.clone(), handle.id.clone())),
+        runtime: Handle::current(),
+    };
+    let response = handle.await_response().await;
+    guard.armed = None;
+    response
+}
+
 /// One admitted call bound to the current, validated peer.
 pub(super) struct Dispatch {
     pub runtime: Handle,
@@ -1005,21 +1036,17 @@ impl Dispatch {
         arguments: JsonObject,
         format: Format,
     ) -> Result<String, Error> {
-        let request = ClientRequest::CallToolRequest(CallToolRequest::new(
+        let message = ClientRequest::CallToolRequest(CallToolRequest::new(
             CallToolRequestParams::new(name).with_arguments(arguments),
         ));
         self.execute(|peer, _| async move {
-            let handle = peer
-                .send_cancellable_request(request, PeerRequestOptions::no_options())
-                .await
-                .map_err(|e| make_service_error(&e))?;
-            let mut guard = CancelOnDrop {
-                armed: Some((handle.peer.clone(), handle.id.clone())),
-                runtime: Handle::current(),
-            };
-            let response = handle.await_response().await;
-            guard.armed = None;
-            output(response, format)
+            if matches!(format, Format::Task) {
+                return task::call(peer, message).await;
+            }
+            output(
+                request(&peer, message, PeerRequestOptions::no_options()).await,
+                format,
+            )
         })
         .await
     }
