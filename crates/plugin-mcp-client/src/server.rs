@@ -18,7 +18,7 @@ use rmcp::model::{
 };
 use rmcp::service::{
     ClientInitializeError, ClientLifecycleMode, ClientServiceExt, NotificationContext, Peer,
-    PeerRequestOptions, RoleClient,
+    PeerRequestOptions, RoleClient, SubscriptionEnd,
 };
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::common::client_side_sse::BoxedSseResponse;
@@ -116,26 +116,59 @@ impl Session {
         {
             return;
         }
-        let filter = SubscriptionFilter::builder().tools_list_changed().build();
-        // An optional stream must not delay startup or prevent TTL refresh.
-        let Ok(Ok(mut stream)) = tokio::time::timeout(deadline, peer.listen(filter)).await else {
-            return;
-        };
-        if stream.acknowledged().tools_list_changed != Some(true) {
-            return;
+        // This loop belongs to one peer. Losing the stream must never
+        // restart that peer or interrupt another operation in progress.
+        let mut failures = 0;
+        loop {
+            let filter = SubscriptionFilter::builder().tools_list_changed().build();
+            match tokio::time::timeout(deadline, peer.listen(filter)).await {
+                Ok(Ok(mut stream)) => {
+                    if stream.acknowledged().tools_list_changed != Some(true) {
+                        return;
+                    }
+                    // Cover changes between listing and acknowledgment, including
+                    // those missed while the previous subscription was down.
+                    self.invalidate_listing(peer).await;
+                    let opened = Instant::now();
+                    while let Ok(Some(notification)) = stream.next().await {
+                        if matches!(
+                            notification,
+                            ServerNotification::ToolListChangedNotification(_)
+                        ) {
+                            self.changes.fetch_add(1, Ordering::Release);
+                        }
+                    }
+                    self.invalidate_listing(peer).await;
+                    if matches!(stream.end(), Some(SubscriptionEnd::Cancelled)) {
+                        return;
+                    }
+                    // Repeated short-lived streams back off even when the
+                    // server acknowledged every request.
+                    if opened.elapsed() >= Duration::from_mins(1) {
+                        failures = 0;
+                    }
+                }
+                Ok(Err(e))
+                    if e.auth_challenge().is_some()
+                        || matches!(
+                            e,
+                            ServiceError::McpError(_)
+                                | ServiceError::Cancelled { .. }
+                                | ServiceError::UnexpectedResponse
+                        ) =>
+                {
+                    return;
+                }
+                _ => {}
+            }
+            tokio::time::sleep(retry_delay(failures)).await;
+            failures = failures.saturating_add(1);
         }
-        // A change between the initial listing and the acknowledgment could
-        // have gone unseen. Refresh once on demand, including RMCP's pages.
+    }
+
+    async fn invalidate_listing(&self, peer: &Peer<RoleClient>) {
         peer.clear_response_cache().await;
         self.changes.fetch_add(1, Ordering::Release);
-        while let Ok(Some(notification)) = stream.next().await {
-            if matches!(
-                notification,
-                ServerNotification::ToolListChangedNotification(_)
-            ) {
-                self.changes.fetch_add(1, Ordering::Release);
-            }
-        }
     }
 }
 
@@ -1033,7 +1066,13 @@ mod tests {
         }
     }
 
-    async fn check_change(modern: bool) {
+    async fn connection(
+        modern: bool,
+    ) -> (
+        Arc<Session>,
+        rmcp::service::RunningService<RoleClient, Arc<Session>>,
+        BufReader<DuplexStream>,
+    ) {
         let (client, server) = tokio::io::duplex(16 * 1024);
         let mut io = BufReader::new(server);
         let session = Arc::new(Session::default());
@@ -1073,7 +1112,51 @@ mod tests {
             session.clone().serve_with_lifecycle(client, mode),
             handshake
         );
-        let service = service.unwrap();
+        (session, service.unwrap(), io)
+    }
+
+    #[tokio::test]
+    async fn ended_subscription_reopens_on_the_same_peer_and_honors_refusal() {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let (session, service, mut io) = connection(true).await;
+            let server = async {
+                let first = request(&mut io, "subscriptions/listen").await;
+                let meta = json!({"io.modelcontextprotocol/subscriptionId":first["id"]});
+                write(
+                    &mut io,
+                    json!({"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged",
+                    "params":{"_meta":meta,"notifications":{"toolsListChanged":true}}}),
+                )
+                .await;
+                write(
+                    &mut io,
+                    json!({"jsonrpc":"2.0","id":first["id"],
+                    "result":{"resultType":"complete","_meta":meta}}),
+                )
+                .await;
+                let second = request(&mut io, "subscriptions/listen").await;
+                assert_ne!(first["id"], second["id"]);
+                assert_eq!(
+                    first["params"]["notifications"],
+                    second["params"]["notifications"]
+                );
+                write(
+                    &mut io,
+                    json!({"jsonrpc":"2.0","id":second["id"],
+                    "error":{"code":-32601,"message":"no longer supported"}}),
+                )
+                .await;
+            };
+            tokio::join!(session.listen(service.peer(), STARTUP_DEADLINE), server);
+            assert_eq!(session.changes.load(Ordering::Acquire), 2);
+            assert!(!service.is_closed());
+        })
+        .await
+        .unwrap();
+    }
+
+    async fn check_change(modern: bool) {
+        let (session, service, mut io) = connection(modern).await;
         let answer = async |io: &mut BufReader<DuplexStream>, name: &str| {
             let req = request(io, "tools/list").await;
             write(
