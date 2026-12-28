@@ -61,6 +61,7 @@ jobs:
           toolchain: stable
           components: rustfmt, clippy
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: runner.os != 'Linux' || runner.environment != 'self-hosted'
         with:
           python-version: "3.13"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -111,7 +112,12 @@ jobs:
           RUNVIL_TEST_BASELINE_AGENT: ../runvil-agent/target/debug/baseline-${{ matrix.binary }}
           RUNVIL_TEST_LINKED_AGENT: ../runvil-agent/target/debug/${{ matrix.binary }}
           RUNVIL_TEST_TASK_AGENT: ../runvil-agent/target/debug/${{ matrix.binary }}
-        run: python tests/transports.py -v
+        run: |
+          if command -v python3 >/dev/null 2>&1; then
+            python3 tests/transports.py -v
+          else
+            python tests/transports.py -v
+          fi
 
   ci-green:
     needs: verify
