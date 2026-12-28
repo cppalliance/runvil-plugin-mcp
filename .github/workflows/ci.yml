@@ -16,16 +16,18 @@ concurrency:
 jobs:
   verify:
     name: Verify (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
+            runner: [self-hosted, Linux, X64, runvil]
             binary: runvil
           - os: windows-latest
+            runner: windows-latest
             binary: runvil.exe
+    runs-on: ${{ matrix.runner }}
     defaults:
       run:
         shell: bash
@@ -42,7 +44,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: cppalliance/runvil-agent
-          ref: bda6bbb11256b2ee019c41cb1002a175642f7c9e
+          ref: 22f20641b8c02ad14a0da9b74235907bf342e926
           path: runvil-agent
           persist-credentials: false
       - name: Check out the historical MCP plugin for upgrade replay
@@ -52,10 +54,8 @@ jobs:
           ref: 870871e2facca974ee1949ebd45f7a7fd61b3d4c
           path: mcp-baseline
           persist-credentials: false
-      - name: Apply test-only ABI 0.15 overlay to disposable Agent and baseline MCP checkouts
-        run: |
-          git -C ../runvil-agent apply ../runvil-plugin-mcp/.github/ci-0.15-agent.patch
-          git -C ../mcp-baseline apply ../runvil-plugin-mcp/.github/ci-0.15-baseline-mcp.patch
+      - name: Adapt historical MCP checkout to ABI 0.15 resource inputs
+        run: git -C ../mcp-baseline apply ../runvil-plugin-mcp/.github/ci-0.15-baseline-mcp.patch
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
@@ -65,6 +65,7 @@ jobs:
           python-version: "3.13"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ runner.environment == 'github-hosted' }}
           workspaces: |
             runvil-plugin-mcp
             runvil-agent
@@ -115,7 +116,7 @@ jobs:
   ci-green:
     needs: verify
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, runvil]
     steps:
       - name: Require both platforms to pass
         run: test "${{ needs.verify.result }}" = success
