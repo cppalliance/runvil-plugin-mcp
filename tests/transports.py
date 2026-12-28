@@ -214,6 +214,8 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path == "/redirected":
+            self.server.methods.append("followed redirect")
         if self.server.drop_subscription:
             self.server.methods.append("unexpected GET")
             self.send_error(503)
@@ -240,25 +242,12 @@ class Handler(BaseHTTPRequestHandler):
     def model_reply(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.rounds.append(body)
-        if len(self.server.rounds) == 1:
+        index = len(self.server.rounds) - 1
+        if index < len(self.server.model_calls):
+            call_id, name, arguments = self.server.model_calls[index]
             output = {
-                "type": "function_call", "id": "f1", "call_id": "one",
-                "name": "mcp_remote__greet", "arguments": "{}",
-            }
-        elif self.server.list_all and len(self.server.rounds) == 2:
-            output = {
-                "type": "function_call", "id": "catalog", "call_id": "all",
-                "name": "GetDynamicTools", "arguments": "{}",
-            }
-        elif len(self.server.rounds) == 2 + self.server.list_all:
-            output = {
-                "type": "function_call", "id": "f2", "call_id": "two",
-                "name": "GetDynamicTools", "arguments": '{"toolName":"mcp_demo__other"}',
-            }
-        elif len(self.server.rounds) == 3 + self.server.list_all:
-            output = {
-                "type": "function_call", "id": "f3", "call_id": "three",
-                "name": "CallDynamicTool", "arguments": '{"toolName":"mcp_demo__other","arguments":{}}',
+                "type": "function_call", "id": f"f{index}", "call_id": call_id,
+                "name": name, "arguments": json.dumps(arguments),
             }
         else:
             output = {
@@ -276,6 +265,10 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self):
+        if self.path == "/redirected":
+            self.server.methods.append("followed redirect")
+            self.send_error(403)
+            return
         if self.path == "/v1/responses":
             return self.model_reply()
         if self.headers.get("Authorization") != "Bearer server-secret":
@@ -283,6 +276,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.methods.append(request["method"])
+        if self.server.redirect_status:
+            self.send_response(self.server.redirect_status)
+            self.send_header("Location", "/redirected")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         self.server.requests.append(request)
         self.server.mcp_headers.append({
             k.lower(): v for k, v in self.headers.items() if k.lower().startswith("mcp-")
@@ -358,13 +357,14 @@ def http_server(lifecycle="modern", *, persistent=False):
         server.requests = []
         server.mcp_headers = []
         server.challenge_method = None
+        server.redirect_status = None
         server.stall_once = None
         server.stalled = threading.Event()
         server.drop_subscription = False
         server.resubscribed = threading.Event()
         server.stop = threading.Event()
         server.rounds = []
-        server.list_all = False
+        server.model_calls = []
         server.legacy_version = None
         server.expire_session = False
         server.offered_versions = []
@@ -938,7 +938,19 @@ return tools.call(info.id, {})
         self.assertFalse((self.root / "starts.txt").exists())
 
     def test_model_sees_only_promoted_schemas_and_can_call_them(self):
-        self.exercise_offers(PROMPT.split("return tools.call")[0] + 'mcp:offer("demo", "greet")\n')
+        self.exercise_offers(PROMPT.split("return tools.call")[0] + 'mcp:offer("demo", "greet")\n',
+                             list_all=True)
+
+    def test_static_before_dynamic(self):
+        self.exercise_offers(PROMPT.split("tools.offer_dynamic")[0] + """\
+mcp:offer("demo", "greet")
+mcp:offer("remote")
+tools.offer_dynamic("mcp")
+""", list_all=True)
+
+    def test_all_static_omits_discovery(self):
+        self.exercise_offers(PROMPT.split("return tools.call")[0] + 'mcp:offer("demo")\n',
+                             all_static=True)
 
     def test_structured_result_is_one_recorded_call(self):
         prompt = PROMPT.split("tools.offer_dynamic")[0] + """\
@@ -982,10 +994,24 @@ mcp:offer("remote", {"greet", "other"})
 """
         self.exercise_offers(prompt, "--plugin", LIB)
 
-    def exercise_offers(self, preamble, *options, list_all=False):
+    def exercise_offers(self, preamble, *options, list_all=False, all_static=False):
         args = ["--workspace", "prompts", "--journal", "tools.db", *options]
         with http_server() as server:
-            server.list_all = list_all
+            server.model_calls = [("direct", "mcp_remote__greet", {})]
+            expected = ["mcp_demo__greet", "mcp_remote__greet", "mcp_remote__other"]
+            if all_static:
+                expected.append("mcp_demo__other")
+            else:
+                expected.extend(["GetDynamicTools", "CallDynamicTool"])
+                if list_all:
+                    server.model_calls.extend([
+                        ("catalog", "GetDynamicTools", {}),
+                        ("promoted", "CallDynamicTool", {"toolName": "mcp_remote__greet", "arguments": {}}),
+                    ])
+                server.model_calls.extend([
+                    ("schema", "GetDynamicTools", {"toolName": "mcp_demo__other"}),
+                    ("dispatch", "CallDynamicTool", {"toolName": "mcp_demo__other", "arguments": {}}),
+                ])
             self.configure(server)
             self.env.update(OPENAI_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1",
                             RUNVIL_MODEL="openai-responses/gpt-5.4-mini")
@@ -997,24 +1023,30 @@ return messages[#messages].content
             (self.workspace / "client.md").write_text(prompt, encoding="utf8")
             answer = self.invoke("client.md", *args)
             self.assertIn("finished", answer)
-            self.assertEqual(len(server.rounds), 5 if list_all else 4)
+            self.assertEqual(len(server.rounds), len(server.model_calls) + 1)
+            results = {}
+            for (call_id, _, _), request in zip(server.model_calls, server.rounds[1:], strict=True):
+                result, = [item["output"] for item in request["input"]
+                           if item.get("type") == "function_call_output" and item["call_id"] == call_id]
+                results[call_id] = result
             if list_all:
-                listing = json.dumps(server.rounds[2]["input"])
-                self.assertIn("mcp_demo__other", listing)
-                for name in SCRIPT_HELPERS:
-                    self.assertNotIn(f"mcp_{name}", listing)
+                listing = json.loads(results["catalog"])
+                self.assertEqual([entry["tool"] for entry in listing], ["mcp_demo__other"])
+                self.assertNotIn("inputSchema", listing[0])
+                self.assertIn("not a dynamic tool", results["promoted"])
+            if not all_static:
+                schema = json.loads(results["schema"])
+                self.assertEqual(schema["tool"], "mcp_demo__other")
+                self.assertIn("A second tool", schema["description"])
+                self.assertEqual(schema["inputSchema"], {"type": "object", "properties": {}})
+                self.assertIn("hello from stdio", results["dispatch"])
             for request in server.rounds:
                 names = [tool["name"] for tool in request["tools"]]
-                self.assertCountEqual(names, [
-                    "mcp_demo__greet", "mcp_remote__greet", "mcp_remote__other",
-                    "GetDynamicTools", "CallDynamicTool",
-                ])
-            self.assertEqual(server.methods.count("tools/call"), 1)
-            transcript = json.dumps(server.rounds[-1]["input"])
+                self.assertCountEqual(names, expected)
+            calls = [r["params"] for r in server.requests if r["method"] == "tools/call"]
+            self.assertEqual([(c["name"], c["arguments"]) for c in calls], [("greet", {})])
             self.assertNotIn("fixture-private-instructions", json.dumps(server.rounds))
-            self.assertIn("hello from http", transcript)
-            self.assertIn("A second tool", transcript)
-            self.assertIn("hello from stdio", transcript)
+            self.assertIn("hello from http", results["direct"])
         self.config.write_text("no credentials", encoding="utf8")
         replay = self.invoke("replay", "1", *args, "--offline")
         self.assertIn("finished", replay)
@@ -1042,6 +1074,17 @@ return messages[#messages].content
 
     def test_expired_session_does_not_repeat_a_call(self):
         self.exercise_http_session("2025-11-25", expire=True)
+
+    def test_discovery_refuses_redirects(self):
+        (self.workspace / "runvil.toml").write_text('[mcp]\nservers = ["remote"]\n', encoding="utf8")
+        self.script('return tools.call("mcp/remote__greet")')
+        for status in (301, 302, 303, 307, 308):
+            with self.subTest(status=status), http_server() as server:
+                self.configure(server)
+                server.redirect_status = status
+                self.invoke("--workspace", "prompts", "client.md", success=False)
+                self.assertIn("server/discover", server.methods)
+                self.assertNotIn("followed redirect", server.methods)
 
     def test_authorization_challenge_does_not_expose_the_realm(self):
         (self.workspace / "runvil.toml").write_text(

@@ -12,6 +12,12 @@ mcp:offer("linear")
 
 The selected tool and all Linear tools become static for this section. Other tools remain discoverable through `GetDynamicTools` and `CallDynamicTool`. Make all offers before the first round of `models.loop()`. Starting another section lets you choose again.
 
+Call static tools directly. The Engine excludes them from discovery and refuses dynamic calls to them before contacting the server. When every offered tool is static, the Engine omits both discovery tools.
+
+### Migrating from Core's legacy MCP client
+
+Prompts using `mcp/get_dynamic_tools` or `mcp/call_dynamic_tool` need to change. For Lua, use `mcp:servers()` and `mcp:tools(server)` to list names, `mcp:describe(server, name)` to inspect a schema and `tools.call` with the handle from `mcp:tool(server, name)` to invoke it. For model access, use the offers above. The Engine's discovery tools take model-visible tool names rather than the old server and tool pair.
+
 To limit discovery to a few tools, select them by their original names:
 
 ```lua
