@@ -1038,12 +1038,18 @@ for line in sys.stdin:
             .count()
     };
 
+    let mut child_env = serde_json::Map::new();
+    if let Ok(ld) = std::env::var("LD_LIBRARY_PATH") {
+        child_env.insert("LD_LIBRARY_PATH".into(), json!(ld));
+    }
+
     for list_changed in [false, true] {
         let _ = std::fs::remove_file(&counts);
         let cfg = mcp_doc(json!({"resolvedServers":{"local":{
             "command": python,
             "args": [script.to_str().unwrap(), counts.to_str().unwrap(), if list_changed { "1" } else { "0" }],
-            "cwd": dir.path().to_str().unwrap()
+            "cwd": dir.path().to_str().unwrap(),
+            "env": child_env
         }}}));
         let clock = crate::cache::FakeClock::new();
         let plugin = Mcp::load_with_clock(&cfg, clock.clone()).unwrap();
