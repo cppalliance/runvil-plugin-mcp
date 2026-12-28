@@ -229,7 +229,7 @@ In Runvil Agent, use `runvil auth` to manage MCP Servers. Set `RUNVIL_MCP_CONFIG
 
 Each entry uses either `url` for Streamable HTTP or `command` for stdio. Supply local arguments as an `args` array of strings, an optional working directory as `cwd`, and child environment variables as an `env` object of strings. The child starts with a cleared environment. On Windows specify an executable ending in .exe. HTTP redirects are disabled. Leave protocol headers, including `Mcp-Param-*`, to the client.
 
-File entries expand `${env:NAME}` and `${userHome}` at load, and default a stdio entry's `cwd` to the process working directory. Embedding applications can supply already resolved entries in `mcpResolvedServers` with literal values and, for stdio entries, both an absolute executable path and an explicit absolute `cwd`. Use each name and destination only once. Restart a running Agent daemon after changing its server configuration.
+File entries expand `${env:NAME}` and `${userHome}` at load, and default a stdio entry's `cwd` to the process working directory. Embedding applications pass `runvil/mcp` inside `HostResources`, using `servers` for file entries or `resolvedServers` for already resolved entries with literal values and, for stdio entries, both an absolute executable path and an explicit absolute `cwd`. Use each name and destination only once. Restart a running Agent daemon after changing its server configuration.
 
 In the workspace's `runvil.toml`, select the servers this workspace may use:
 
@@ -242,7 +242,7 @@ Omit the section to inherit all enabled servers. Use `servers = []` to select no
 
 ## Set execution limits per server
 
-In `runvil auth`, open **MCP Servers**, expand **Execution limits** for the server, and save your changes. Leave fields blank for defaults. Restart a running daemon to load the saved settings. If your Agent predates these controls, use `RUNVIL_MCP_CONFIG` with the optional integers alongside `url` or `command` as shown above. Embedding Hosts can pass the same fields in `mcpResolvedServers`. The workspace selects servers; the application controls their limits.
+In `runvil auth`, open **MCP Servers**, expand **Execution limits** for the server, and save your changes. Leave fields blank for defaults. Restart a running daemon to load the saved settings. If your Agent predates these controls, use `RUNVIL_MCP_CONFIG` with the optional integers alongside `url` or `command` as shown above. Embedding Hosts can pass the same fields in `runvil/mcp.resolvedServers`. The workspace selects servers; the application controls their limits.
 
 - `startupTimeout`: 1 to 86,400 seconds per startup attempt, catalog refresh or subscription setup. Default 120.
 - `callTimeout`: 1 to 86,400 seconds per dispatched operation. Default 300. Queueing and connection recovery can add waiting time. The Host can stop a run earlier.
@@ -268,13 +268,15 @@ By default each startup attempt has 2 minutes to negotiate and list tools. A req
 
 Each run freezes its tool names, schemas and routes. When a listing page's `ttlMs` expires, the next required run waits for a refreshed catalog. Concurrent requests for the same expired listing share the refresh. A zero lifetime allows the current snapshot and asks for a fresh listing on the next run. An optional Pack can use the last complete listing while a refresh starts.
 
-A `notifications/tools/list_changed` message also marks a listing stale. The client accepts direct notifications from older servers. It requests `subscriptions/listen` from modern servers advertising tool list changes. If the stream ends, the client reopens it on the same connection with delays starting at 1 second and doubling up to 1 minute. Acknowledgment and stream loss both invalidate the cached listing so the next run can pick up missed changes.
+One loaded Plugin owns shared connections and retained catalogs. Initial server namespaces listed at load are pinned for the Plugin lifetime (empty load pins zero slots). Unowned connections stay warm for 60 seconds (`CONNECTION_GRACE`), and unpinned dynamic catalogs stay retained for 180 seconds (`CATALOG_GRACE`), bounded by count and bytes during churn. TTL-only modern snapshots can be reused across idle reconnects while uninvalidated, whereas servers supporting change notifications refresh after a disconnect gap.
+
+A `notifications/tools/list_changed` message also marks a listing stale. The client accepts direct notifications from older servers. It requests `subscriptions/listen` from modern servers advertising tool list changes before the initial listing check so acknowledgment does not trigger a redundant download. If the stream ends, the client reopens it on the same connection with delays starting at 1 second and doubling up to 1 minute. Reconnection and stream loss invalidate the cached listing so the next run picks up missed changes.
 
 Modern HTTP opens a fresh subscription when a stream drops. Only older initialization-based HTTP connections use event IDs to resume a stream. An explicit cancellation, rejection or authorization challenge stops subscription retries, including after acknowledgment. Cache expiration still applies when notifications are unavailable. Older servers without cache hints or change notifications keep their listing until reconnection.
 
 If a list changes during pagination, the client discards the partial list and starts again within the same page and time limits. A server that keeps changing can be unavailable for that run. Other ready servers remain usable.
 
-Offline replay restores the frozen catalog and the recorded answers without contacting the servers. Hosts can set `mcpDeferred` for a continuation to postpone connection startup until live work. A live call checks the server selection, destination, tool name and input schema again. Start a new run if the tool changed.
+Offline replay restores the frozen catalog and the recorded answers without contacting the servers. Hosts can set `deferred` inside `runvil/mcp` for a continuation to postpone connection startup until live work. A live call checks the server selection, destination, authorization epoch, tool name and input schema again. Start a new run if the tool changed.
 
 When replaying after an upgrade, keep the same workspace permissions and plugin selection. Switching from Agent's bundled plugin to a separately loaded library can change the recorded workspace policy even when both provide `mcp`. If Agent reports `journal.policy_conflict`, restore the original selection.
 

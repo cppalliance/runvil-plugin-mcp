@@ -132,6 +132,45 @@ impl Destination {
         digest.finalize().into()
     }
 
+    /// Secret-free fingerprint covering destination, credentials, and execution policy.
+    pub(crate) fn config_fingerprint(&self, policy: &crate::policy::Policy) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        digest.update(self.task_binding());
+        policy.fingerprint_into(&mut digest);
+        digest.finalize().into()
+    }
+
+    /// Secret-free key for caching the server's negotiated protocol era.
+    pub(crate) fn era_key(&self, config_fp: &[u8; 32]) -> String {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+        let mut digest = Sha256::new();
+        match self {
+            Self::Remote(e) => {
+                if let Ok(url) = reqwest::Url::parse(&e.url) {
+                    digest.update(b"http-origin");
+                    digest.update(url.origin().ascii_serialization().as_bytes());
+                } else {
+                    digest.update(b"http-url");
+                    digest.update(e.url.as_bytes());
+                }
+                digest.update(config_fp);
+            }
+            Self::Local(e) => {
+                digest.update(b"stdio");
+                digest.update(e.command.to_string_lossy().as_bytes());
+                digest.update(config_fp);
+            }
+        }
+        let hash = digest.finalize();
+        let mut out = String::with_capacity(hash.len() * 2);
+        for byte in hash {
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+
     pub(crate) fn identity(&self) -> String {
         use sha2::{Digest, Sha256};
         use std::fmt::Write as _;

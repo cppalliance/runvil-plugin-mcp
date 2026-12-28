@@ -16,6 +16,7 @@ use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 
 use super::seconds;
+use crate::catalog::OpGuard;
 use crate::policy::Permit;
 
 /// What a content block this change does not know becomes. rmcp's content
@@ -263,6 +264,7 @@ pub(crate) struct Dispatch {
     pub(crate) runtime: Handle,
     pub(crate) peer: Peer<RoleClient>,
     pub(crate) permit: Permit,
+    pub(crate) _op_guard: OpGuard,
 }
 
 pub(super) fn tool_request(name: String, arguments: JsonObject) -> ClientRequest {
@@ -303,10 +305,12 @@ impl Dispatch {
             runtime,
             peer,
             permit,
+            _op_guard,
         } = self;
         let timeout = permit.deadline;
         let operation = operation(peer, permit.result_bytes);
         let mut task = AbortOnDrop(runtime.spawn(async move {
+            let _op_guard = _op_guard;
             match tokio::time::timeout(timeout, operation).await {
                 Ok(result) => permit.finish(result),
                 Err(_) => Err(make_service_error(&ServiceError::Timeout { timeout })),

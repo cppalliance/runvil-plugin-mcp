@@ -4,7 +4,7 @@
 use rmcp::model::{ProtocolVersion, ServerCapabilities, ServerPeerInfo, TASKS_EXTENSION_ID};
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Profile {
     protocol_version: ProtocolVersion,
@@ -16,7 +16,7 @@ pub(crate) struct Profile {
     pub(crate) capabilities: Capabilities,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Capabilities {
     tools: bool,

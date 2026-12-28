@@ -1,5 +1,6 @@
 //! Application-scoped MCP connections, Host permissions, and frozen run catalogs.
 
+mod cache;
 mod catalog;
 mod entry;
 mod plugin;

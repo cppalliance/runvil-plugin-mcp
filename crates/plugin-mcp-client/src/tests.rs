@@ -9,16 +9,20 @@ use crate::catalog::{
 use crate::entry;
 use crate::plugin::Mcp;
 use crate::script;
-use crate::server::{self, State};
+use crate::server;
 
-fn catalog_for(plugin: &Mcp, settings: &str) -> Box<dyn Pack> {
+fn mcp_doc(value: Value) -> String {
+    json!({"runvil/mcp": value}).to_string()
+}
+
+fn catalog_for(plugin: &Mcp, resources: &str) -> Box<dyn Pack> {
     plugin
-        .attach_with(settings)
+        .attach_host(resources)
         .unwrap()
         .unwrap()
-        .begin_run()
+        .begin_run(resources)
         .unwrap()
-        .new_pack("runvil/mcp")
+        .new_pack("runvil/mcp", resources)
         .unwrap()
 }
 
@@ -58,59 +62,68 @@ fn names_are_stable_disjoint_and_fit_the_wire_budget() {
 
 #[test]
 fn playback_preserves_explicit_empty_selection_and_rejects_tampered_routes() {
-    let plugin = Mcp::load().unwrap();
+    let plugin = Mcp::load("{}").unwrap();
     assert!(!plugin.has_thread());
-    assert!(plugin.servers.runtime.is_none());
+    assert!(plugin.servers.runtime_handle().is_none());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
-    let attempt = |settings, request| {
-        let pack = catalog_for(&plugin, settings);
-        let result = runtime.block_on(pack.prepare(request).unwrap());
+    let attempt = |settings: String, request| {
+        let pack = catalog_for(&plugin, &settings);
+        let result = runtime.block_on(pack.prepare(request, "{}").unwrap());
         assert_eq!(pack.tools().len(), usize::from(result.is_ok()));
         result.is_ok()
     };
-    assert!(attempt("{}", restore(tool(), "greet")));
-    assert!(attempt(r#"{"servers":["demo"]}"#, restore(tool(), "greet")));
-    assert!(!attempt(r#"{"servers":[]}"#, restore(tool(), "greet")));
-    assert!(!attempt(
-        r#"{"servers":["other"]}"#,
+    assert!(attempt("{}".to_owned(), restore(tool(), "greet")));
+    assert!(attempt(
+        mcp_doc(json!({"allowed":["demo"]})),
         restore(tool(), "greet")
     ));
-    assert!(!attempt("{}", restore(tool(), "write")));
+    assert!(!attempt(
+        mcp_doc(json!({"allowed":[]})),
+        restore(tool(), "greet")
+    ));
+    assert!(!attempt(
+        mcp_doc(json!({"allowed":["other"]})),
+        restore(tool(), "greet")
+    ));
+    assert!(!attempt("{}".to_owned(), restore(tool(), "write")));
     let mut forged = tool();
     forged.survives_stop = true;
-    assert!(!attempt("{}", restore(forged, "greet")));
+    assert!(!attempt("{}".to_owned(), restore(forged, "greet")));
     assert!(!attempt(
-        "{}",
+        "{}".to_owned(),
         restore(tool().with_observe_replay(true), "greet")
     ));
     assert!(!attempt(
-        "{}",
+        "{}".to_owned(),
         restore(tool().with_wire_name("other"), "greet")
     ));
     assert!(!attempt(
-        "{}",
+        "{}".to_owned(),
         restore(tool().with_output_schema(json!(42)), "greet")
     ));
     let mut oversized = tool();
     oversized.description = "x".repeat(runvil_plugin_sdk::sys::RV_MAX_TOOL_TEXT + 1);
-    assert!(!attempt("{}", restore(oversized, "greet")));
+    assert!(!attempt("{}".to_owned(), restore(oversized, "greet")));
 }
 
 #[test]
 fn server_profiles_preserve_old_recordings_and_match_recorded_routes() {
-    let plugin = Mcp::load().unwrap();
+    let plugin = Mcp::load("{}").unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
     let restore = |metadata: Value| {
         let pack = catalog_for(&plugin, "{}");
         runtime.block_on(
-            pack.prepare(Preparation::Restore {
-                tools: vec![tool()],
-                metadata,
-            })
+            pack.prepare(
+                Preparation::Restore {
+                    tools: vec![tool()],
+                    metadata,
+                },
+                "{}",
+            )
             .unwrap(),
         )
     };
@@ -138,14 +151,14 @@ fn server_profiles_preserve_old_recordings_and_match_recorded_routes() {
 
 #[test]
 fn zero_tool_targets_are_bound_to_permissions_and_exact_script_helpers() {
-    let plugin = Mcp::load().unwrap();
+    let plugin = Mcp::load("{}").unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
-    let restore = |settings, metadata: Value, tools: Vec<ToolInfo>| {
-        let pack = catalog_for(&plugin, settings);
+    let restore = |settings: String, metadata: Value, tools: Vec<ToolInfo>| {
+        let pack = catalog_for(&plugin, &settings);
         runtime.block_on(
-            pack.prepare(Preparation::Restore { tools, metadata })
+            pack.prepare(Preparation::Restore { tools, metadata }, "{}")
                 .unwrap(),
         )
     };
@@ -160,29 +173,45 @@ fn zero_tool_targets_are_bound_to_permissions_and_exact_script_helpers() {
     let mut sample = RunCatalog::default();
     sample.targets.insert("docs".into(), "b".repeat(64));
     let helpers = script::definitions(&sample);
-    assert_eq!(restore("{}", rows.clone(), helpers.clone()).unwrap(), rows);
-    assert!(restore(r#"{"servers":[]}"#, rows.clone(), helpers.clone()).is_err());
+    assert_eq!(
+        restore("{}".to_owned(), rows.clone(), helpers.clone()).unwrap(),
+        rows
+    );
+    assert!(
+        restore(
+            mcp_doc(json!({"allowed":[]})),
+            rows.clone(),
+            helpers.clone()
+        )
+        .is_err()
+    );
     let mut bad = rows.clone();
     bad[TARGETS]["docs"] = json!("bad");
-    assert!(restore("{}", bad, helpers.clone()).is_err());
+    assert!(restore("{}".to_owned(), bad, helpers.clone()).is_err());
     let mut forged = helpers.clone();
     forged[0].wire_name = Some("advertised".into());
-    assert!(restore("{}", rows.clone(), forged).is_err());
+    assert!(restore("{}".to_owned(), rows.clone(), forged).is_err());
     let mut doubled = helpers.clone();
     doubled.push(helpers[0].clone());
-    assert!(restore("{}", rows.clone(), doubled).is_err());
+    assert!(restore("{}".to_owned(), rows.clone(), doubled).is_err());
     // Reworded helper prose must not break replay; schema or flag changes must.
     let mut reworded = helpers.clone();
     reworded[0].description = "Older wording from a prior plugin release.".into();
-    assert_eq!(restore("{}", rows.clone(), reworded.clone()).unwrap(), rows);
+    assert_eq!(
+        restore("{}".to_owned(), rows.clone(), reworded.clone()).unwrap(),
+        rows
+    );
     let restored_pack = catalog_for(&plugin, "{}");
     runtime
         .block_on(
             restored_pack
-                .prepare(Preparation::Restore {
-                    tools: reworded.clone(),
-                    metadata: rows.clone(),
-                })
+                .prepare(
+                    Preparation::Restore {
+                        tools: reworded.clone(),
+                        metadata: rows.clone(),
+                    },
+                    "{}",
+                )
                 .unwrap(),
         )
         .unwrap();
@@ -197,43 +226,46 @@ fn zero_tool_targets_are_bound_to_permissions_and_exact_script_helpers() {
     );
     let mut empty_desc = helpers.clone();
     empty_desc[0].description.clear();
-    assert!(restore("{}", rows.clone(), empty_desc).is_err());
+    assert!(restore("{}".to_owned(), rows.clone(), empty_desc).is_err());
     let mut changed_schema = helpers.clone();
     changed_schema[0].input_schema = json!({"type":"object"});
-    assert!(restore("{}", rows.clone(), changed_schema).is_err());
+    assert!(restore("{}".to_owned(), rows.clone(), changed_schema).is_err());
     let mut flipped_flag = helpers;
     flipped_flag[0].structured_output = true;
-    assert!(restore("{}", rows, flipped_flag).is_err());
+    assert!(restore("{}".to_owned(), rows, flipped_flag).is_err());
 }
 
 #[test]
 fn settings_and_credentials_reject_malformed_types_and_duplicate_keys() {
-    let plugin =
-        Mcp::load_with(r#"{"mcpServers":{"demo":{"url":"https://example.test/mcp"}}}"#).unwrap();
+    let plugin = Mcp::load(&mcp_doc(
+        json!({"servers":{"demo":{"url":"https://example.test/mcp"}}}),
+    ))
+    .unwrap();
     for bad in ["[]", "null", "true", "42", r#""demo""#] {
         assert!(
-            plugin.attach_with(bad).is_err(),
+            plugin.attach_host(bad).is_err(),
             "expected refusal for {bad}"
         );
     }
-    assert!(plugin.attach_with("{}").is_ok());
-    assert!(plugin.attach_with(r#"{"servers":[]}"#).is_ok());
+    assert!(plugin.attach_host("{}").is_ok());
+    assert!(plugin.attach_host(&mcp_doc(json!({"allowed":[]}))).is_ok());
 
     for bad in [
-        r#"{"mcpDeferred":"true"}"#,
-        r#"{"mcpDeferred":null}"#,
-        r#"{"mcpDeferred":1}"#,
-        r#"{"mcpDeferred":false,"mcpDeferred":true}"#,
-        r#"{"mcpServers":{},"mcpServers":{}}"#,
-        r#"{"mcpResolvedServers":{},"mcpResolvedServers":{}}"#,
-        r#"{"mcpServers":{"demo":{"url":"https://a.test"},"demo":{"url":"https://b.test"}}}"#,
-        r#"{"mcpResolvedServers":{"demo":{"url":"https://a.test"},"demo":{"url":"https://b.test"}}}"#,
-        r#"{"mcpServers":{"demo":{"url":"https://a.test","headers":{"Authorization":"a","Authorization":"b"}}}}"#,
+        r#"{"runvil/mcp":{"deferred":"true"}}"#,
+        r#"{"runvil/mcp":{"deferred":null}}"#,
+        r#"{"runvil/mcp":{"deferred":1}}"#,
+        r#"{"runvil/mcp":{"deferred":false,"deferred":true}}"#,
+        r#"{"runvil/mcp":{"servers":{},"servers":{}}}"#,
+        r#"{"runvil/mcp":{"resolvedServers":{},"resolvedServers":{}}}"#,
+        r#"{"runvil/mcp":{"servers":{"demo":{"url":"https://a.test"},"demo":{"url":"https://b.test"}}}}"#,
+        r#"{"runvil/mcp":{"resolvedServers":{"demo":{"url":"https://a.test"},"demo":{"url":"https://b.test"}}}}"#,
+        r#"{"runvil/mcp":{"servers":{"demo":{"url":"https://a.test","headers":{"Authorization":"a","Authorization":"b"}}}}}"#,
+        r#"{"runvil/mcp":{},"runvil/mcp":{}}"#,
     ] {
-        assert!(Mcp::load_with(bad).is_err(), "expected refusal for {bad}");
+        assert!(Mcp::load(bad).is_err(), "expected refusal for {bad}");
     }
     // Unrelated plugin sections may contain keys MCP does not inspect.
-    assert!(Mcp::load_with(r#"{"other":{"x":1,"x":2},"mcpDeferred":true}"#).is_ok());
+    assert!(Mcp::load(r#"{"other":{"x":1,"x":2},"runvil/mcp":{"deferred":true}}"#).is_ok());
 }
 
 #[test]
@@ -244,9 +276,27 @@ fn namespace_boundaries_match_between_load_and_restore() {
     assert!(!valid_namespace(&over));
     assert!(!valid_namespace(""));
     assert!(!valid_namespace("bad\nname"));
-    let plugin = Mcp::load().unwrap();
+    let plugin = Mcp::load("{}").unwrap();
+    let owner = plugin.pool.register_owner(None);
+    let run_owner = plugin.pool.register_owner(Some(owner));
     let access = Access {
-        servers: plugin.servers.clone(),
+        run: std::sync::Arc::new(crate::plugin::RunState {
+            owner_id: run_owner,
+            host: std::sync::Arc::new(crate::plugin::HostState {
+                owner_id: owner,
+                pool: std::sync::Arc::clone(&plugin.pool),
+                servers: std::sync::Arc::clone(&plugin.servers),
+                runtime_init: std::sync::Arc::new(|| {
+                    Err(runvil_plugin_sdk::Refusal::new("unused"))
+                }),
+                task_scope: None,
+                allowed: BTreeSet::new(),
+                inherit_offline: true,
+            }),
+            seq: std::sync::atomic::AtomicU64::new(0),
+        }),
+        pool: std::sync::Arc::clone(&plugin.pool),
+        servers: std::sync::Arc::clone(&plugin.servers),
         allowed: BTreeSet::new(),
         task_scope: None,
         inherit_offline: true,
@@ -255,8 +305,8 @@ fn namespace_boundaries_match_between_load_and_restore() {
     assert!(access.validate_target(&max, &identity).is_ok());
     for bad in ["", &over, "bad\nname"] {
         assert!(access.validate_target(bad, &identity).is_err());
-        let config = json!({"mcpServers":{(bad):{"url":"https://example.test/mcp"}}});
-        assert!(Mcp::load_with(&config.to_string()).is_err());
+        let config = mcp_doc(json!({"servers":{(bad):{"url":"https://example.test/mcp"}}}));
+        assert!(Mcp::load(&config).is_err());
     }
 }
 
@@ -264,23 +314,41 @@ fn namespace_boundaries_match_between_load_and_restore() {
 fn empty_tool_description_is_rejected_on_restore() {
     let mut empty = tool();
     empty.description.clear();
-    let plugin = Mcp::load().unwrap();
+    let plugin = Mcp::load("{}").unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
     let pack = catalog_for(&plugin, "{}");
     assert!(
         runtime
-            .block_on(pack.prepare(restore(empty, "greet")).unwrap())
+            .block_on(pack.prepare(restore(empty, "greet"), "{}").unwrap())
             .is_err()
     );
 }
 
 #[test]
 fn restoration_checks_server_identity_and_both_catalog_budgets() {
-    let plugin = Mcp::load().unwrap();
+    let plugin = Mcp::load("{}").unwrap();
+    let owner = plugin.pool.register_owner(None);
+    let run_owner = plugin.pool.register_owner(Some(owner));
     let access = Access {
-        servers: plugin.servers.clone(),
+        run: std::sync::Arc::new(crate::plugin::RunState {
+            owner_id: run_owner,
+            host: std::sync::Arc::new(crate::plugin::HostState {
+                owner_id: owner,
+                pool: std::sync::Arc::clone(&plugin.pool),
+                servers: std::sync::Arc::clone(&plugin.servers),
+                runtime_init: std::sync::Arc::new(|| {
+                    Err(runvil_plugin_sdk::Refusal::new("unused"))
+                }),
+                task_scope: None,
+                allowed: BTreeSet::new(),
+                inherit_offline: true,
+            }),
+            seq: std::sync::atomic::AtomicU64::new(0),
+        }),
+        pool: std::sync::Arc::clone(&plugin.pool),
+        servers: std::sync::Arc::clone(&plugin.servers),
         allowed: BTreeSet::new(),
         task_scope: None,
         inherit_offline: true,
@@ -319,23 +387,31 @@ fn restoration_checks_server_identity_and_both_catalog_budgets() {
 
 #[test]
 fn invalid_entry_is_isolated_and_an_extra_pack_does_not_wait_for_it() {
-    let plugin = Mcp::load_with(r#"{"mcpServers":{"broken":{"url":"not-a-url"}}}"#).unwrap();
-    assert!(plugin.attach_with(r#"{"servers":["missing"]}"#).is_err());
+    let config = mcp_doc(json!({"servers":{"broken":{"url":"not-a-url"}}}));
+    let plugin = Mcp::load(&config).unwrap();
+    assert!(
+        plugin
+            .attach_host(&mcp_doc(json!({
+                "servers":{"broken":{"url":"not-a-url"}},
+                "allowed":["missing"]
+            })))
+            .is_err()
+    );
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
-    let required = catalog_for(&plugin, "{}");
+    let required = catalog_for(&plugin, &config);
     let refusal = runtime
-        .block_on(required.prepare(Preparation::Required).unwrap())
+        .block_on(required.prepare(Preparation::Required, &config).unwrap())
         .unwrap_err();
     assert_eq!(
         refusal.reason(),
         "broken: MCP url must start with http:// or https://"
     );
-    let extra = catalog_for(&plugin, "{}");
+    let extra = catalog_for(&plugin, &config);
     assert_eq!(
         runtime
-            .block_on(extra.prepare(Preparation::Extra).unwrap())
+            .block_on(extra.prepare(Preparation::Extra, &config).unwrap())
             .unwrap(),
         json!({})
     );
@@ -347,19 +423,16 @@ fn restoring_a_live_continuation_does_not_start_the_server() {
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-    let config = json!({"mcpDeferred":true,"mcpServers":{"demo":{"url":url}}});
-    let plugin = Mcp::load_with(&config.to_string()).unwrap();
-    let pack = catalog_for(&plugin, "{}");
+    let config = mcp_doc(json!({"deferred":true,"servers":{"demo":{"url":url}}}));
+    let plugin = Mcp::load(&config).unwrap();
+    let pack = catalog_for(&plugin, &config);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
     runtime
-        .block_on(pack.prepare(restore(tool(), "greet")).unwrap())
+        .block_on(pack.prepare(restore(tool(), "greet"), "{}").unwrap())
         .unwrap();
-    assert!(matches!(
-        *plugin.servers.connections["demo"].state.borrow(),
-        State::Starting
-    ));
+    assert!(plugin.servers.inner.lock().unwrap().entries.is_empty());
     assert_eq!(
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
@@ -375,22 +448,23 @@ async fn later_hosts_can_start_previously_unselected_servers() {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-    let config = json!({"mcpResolvedServers":{"demo":{"url":url}}});
-    let plugin = Mcp::load_with(&config.to_string()).unwrap();
-    assert!(plugin.attach_with(r#"{"servers":["unknown"]}"#).is_err());
-    let default_host = plugin.attach_host().unwrap().unwrap();
-    let _empty = catalog_for(&plugin, r#"{"servers":[]}"#);
+    let config = mcp_doc(json!({"resolvedServers":{"demo":{"url":url}}}));
+    let empty_allowed = mcp_doc(json!({"resolvedServers":{"demo":{"url":url}},"allowed":[]}));
+    let plugin = Mcp::load(&config).unwrap();
     assert!(
-        timeout(Duration::from_millis(100), listener.accept())
-            .await
+        plugin
+            .attach_host(&mcp_doc(json!({
+                "resolvedServers":{"demo":{"url":url}},
+                "allowed":["unknown"]
+            })))
             .is_err()
     );
-    let _selected = catalog_for(&plugin, r#"{"servers":["demo"]}"#);
+    let _empty = catalog_for(&plugin, &empty_allowed);
+    let _selected = catalog_for(&plugin, &config);
     let _active = timeout(Duration::from_secs(5), listener.accept())
         .await
         .unwrap()
         .unwrap();
-    let _all = default_host.begin_run().unwrap();
     assert!(
         timeout(Duration::from_millis(100), listener.accept())
             .await
@@ -400,17 +474,17 @@ async fn later_hosts_can_start_previously_unselected_servers() {
 
 #[test]
 fn a_destination_has_one_credential_identity() {
-    let config = json!({"mcpServers":{
+    let config = mcp_doc(json!({"servers":{
         "first":{"url":"https://example.test:443","headers":{"Authorization":"one"}},
         "other":{"url":"https://example.test/","headers":{"Authorization":"two"}}
-    }});
-    assert!(Mcp::load_with(&config.to_string()).is_err());
+    }}));
+    assert!(Mcp::load(&config).is_err());
     for name in ["first", "other"] {
-        let mixed = json!({
-            "mcpServers":{"first":{"url":"https://example.test:443"}},
-            "mcpResolvedServers":{(name):{"url":"https://example.test/"}}
-        });
-        let error = Mcp::load_with(&mixed.to_string()).err().unwrap();
+        let mixed = mcp_doc(json!({
+            "servers":{"first":{"url":"https://example.test:443"}},
+            "resolvedServers":{(name):{"url":"https://example.test/"}}
+        }));
+        let error = Mcp::load(&mixed).err().unwrap();
         assert_eq!(
             error.reason(),
             if name == "first" {
@@ -457,10 +531,14 @@ async fn expired_pages_refresh_once_for_concurrent_runs_without_mutating_old_too
     use tokio::time::{Duration, timeout};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-    let plugin = Mcp::load_with(&json!({"mcpServers":{"demo":{"url":url}}}).to_string()).unwrap();
+    let config = mcp_doc(json!({"servers":{"demo":{"url":url}}}));
+    let plugin = Mcp::load(&config).unwrap();
     let prepare = || async {
-        let pack = catalog_for(&plugin, "{}");
-        pack.prepare(Preparation::Required).unwrap().await.unwrap();
+        let pack = catalog_for(&plugin, &config);
+        pack.prepare(Preparation::Required, &config)
+            .unwrap()
+            .await
+            .unwrap();
         pack
     };
     let page = |name: &str, ttl: u64| {
@@ -514,19 +592,54 @@ async fn queued_host_rechecks_the_tool_after_another_host_refreshes_it() {
     use tokio::time::{Duration, timeout};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let config = json!({"mcpResolvedServers":{"demo":{
+    let config = mcp_doc(json!({"resolvedServers":{"demo":{
         "url":format!("http://{}/mcp", listener.local_addr().unwrap()),
         "maxConcurrentCalls":1,"queueCapacity":1
-    }}});
-    let plugin = Mcp::load_with(&config.to_string()).unwrap();
-    let host = || Access {
-        servers: plugin.servers.clone(),
-        allowed: BTreeSet::from(["demo".to_owned()]),
-        task_scope: None,
-        inherit_offline: false,
+    }}}));
+    let plugin = Mcp::load(&config).unwrap();
+    let make_access = || {
+        let host = plugin.attach_host(&config).unwrap().unwrap();
+        let run = host.begin_run(&config).unwrap();
+        let _ = run;
+        let owner = plugin.pool.register_owner(None);
+        let run_owner = plugin.pool.register_owner(Some(owner));
+        let parsed = crate::plugin::Config::parse(&config)
+            .unwrap()
+            .resolve_entries()
+            .unwrap();
+        let (key, _, _) = parsed["demo"].as_ref().unwrap();
+        let key = key.clone();
+        drop(parsed);
+        let runtime_handle = plugin.servers.runtime_handle().unwrap();
+        plugin.pool.update_owner(
+            run_owner,
+            1,
+            std::collections::BTreeMap::from([("demo".into(), key.clone())]),
+        );
+        let access = Access {
+            run: std::sync::Arc::new(crate::plugin::RunState {
+                owner_id: run_owner,
+                host: std::sync::Arc::new(crate::plugin::HostState {
+                    owner_id: owner,
+                    pool: std::sync::Arc::clone(&plugin.pool),
+                    servers: std::sync::Arc::clone(&plugin.servers),
+                    runtime_init: std::sync::Arc::new(move || Ok(runtime_handle.clone())),
+                    task_scope: None,
+                    allowed: BTreeSet::from(["demo".to_owned()]),
+                    inherit_offline: false,
+                }),
+                seq: std::sync::atomic::AtomicU64::new(1),
+            }),
+            pool: std::sync::Arc::clone(&plugin.pool),
+            servers: std::sync::Arc::clone(&plugin.servers),
+            allowed: BTreeSet::from(["demo".to_owned()]),
+            task_scope: None,
+            inherit_offline: false,
+        };
+        (access, key)
     };
-    let (a, b) = (host(), host());
-    let identity = &plugin.servers.connections["demo"].identity;
+    let (a, key) = make_access();
+    let (b, _) = make_access();
     let page = |name: &str| {
         json!({
             "resultType":"complete","ttlMs":0,"cacheScope":"private",
@@ -546,27 +659,80 @@ async fn queued_host_rechecks_the_tool_after_another_host_refreshes_it() {
             .await;
             reply_once(&listener, "tools/list", page("old")).await;
         };
-        a.start_selected();
-        let (first, ()) = tokio::join!(a.snapshot(true), server);
-        assert!(first.unwrap().lookup("demo", "old").is_some());
+        let (first, ()) = tokio::join!(a.snapshot(true, &config), server);
+        let snap = first.unwrap();
+        assert!(snap.lookup("demo", "old").is_some());
+        let (ck, cg, he, re) = snap.conn_keys["demo"].clone();
+        let identity = snap.targets["demo"].clone();
         let old = |ready: &server::Ready| ready.catalog.contains_key("old");
-        let active = a.dispatch("demo", identity, old).await.unwrap();
-        let mut queued = Box::pin(b.dispatch("demo", identity, old));
+        let active = a
+            .dispatch(
+                crate::catalog::DispatchTarget {
+                    namespace: "demo",
+                    identity: &identity,
+                    conn_key: &ck,
+                    expected_gen: cg,
+                    expected_epochs: (he, re),
+                },
+                &config,
+                old,
+            )
+            .await
+            .unwrap();
+        let (b_ck, b_cg, b_he, b_re) = {
+            let (bhe, bre) = b.pool.epochs(b.run.owner_id, "demo");
+            (key.clone(), cg, bhe, bre)
+        };
+        let mut queued = Box::pin(b.dispatch(
+            crate::catalog::DispatchTarget {
+                namespace: "demo",
+                identity: &identity,
+                conn_key: &b_ck,
+                expected_gen: b_cg,
+                expected_epochs: (b_he, b_re),
+            },
+            &config,
+            old,
+        ));
         assert!(futures_util::poll!(&mut queued).is_pending());
-        let full = a.dispatch("demo", identity, old).await.err().unwrap();
+        let full = a
+            .dispatch(
+                crate::catalog::DispatchTarget {
+                    namespace: "demo",
+                    identity: &identity,
+                    conn_key: &ck,
+                    expected_gen: cg,
+                    expected_epochs: (he, re),
+                },
+                &config,
+                old,
+            )
+            .await
+            .err()
+            .unwrap();
         assert!(full.message().contains("not sent"));
 
         let (next, ()) = tokio::join!(
-            a.snapshot(true),
+            a.snapshot(true, &config),
             reply_once(&listener, "tools/list", page("new"))
         );
         assert!(next.unwrap().lookup("demo", "new").is_some());
         drop(active);
         assert_eq!(queued.await.err().unwrap(), unavailable());
         assert!(
-            b.dispatch("demo", identity, |r| r.catalog.contains_key("new"))
-                .await
-                .is_ok()
+            b.dispatch(
+                crate::catalog::DispatchTarget {
+                    namespace: "demo",
+                    identity: &identity,
+                    conn_key: &b_ck,
+                    expected_gen: b_cg,
+                    expected_epochs: (b_he, b_re),
+                },
+                &config,
+                |r| r.catalog.contains_key("new"),
+            )
+            .await
+            .is_ok()
         );
     })
     .await
@@ -607,17 +773,17 @@ fn only_file_configuration_expands_variables() {
 
 #[test]
 fn required_server_reports_the_problem_without_echoing_configuration() {
-    let config = json!({"mcpResolvedServers":{"notes":{
+    let config = mcp_doc(json!({"resolvedServers":{"notes":{
         "url":"https://example.test/?token=private",
         "headers":{"private key":"private value"}
-    }}});
-    let plugin = Mcp::load_with(&config.to_string()).unwrap();
-    let pack = catalog_for(&plugin, "{}");
+    }}}));
+    let plugin = Mcp::load(&config).unwrap();
+    let pack = catalog_for(&plugin, &config);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
     let error = runtime
-        .block_on(pack.prepare(Preparation::Required).unwrap())
+        .block_on(pack.prepare(Preparation::Required, &config).unwrap())
         .unwrap_err();
     assert_eq!(error.reason(), "notes: invalid MCP header name");
 }
@@ -655,4 +821,367 @@ fn credentials_and_protocol_headers_stay_out_of_diagnostics() {
             assert!(!error.contains("fixture-secret"));
         }
     }
+}
+
+#[tokio::test]
+async fn http_fake_clock_30_90_200_reuses_fresh_ttl_and_refreshes_expired_or_evicted() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::time::{Duration, timeout};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let discovers = std::sync::Arc::new(AtomicUsize::new(0));
+    let lists = std::sync::Arc::new(AtomicUsize::new(0));
+    let ttl_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(300_000));
+    let (d_cnt, l_cnt, ttl_cfg) = (
+        std::sync::Arc::clone(&discovers),
+        std::sync::Arc::clone(&lists),
+        std::sync::Arc::clone(&ttl_ms),
+    );
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            let (d_cnt, l_cnt, ttl_cfg) = (
+                std::sync::Arc::clone(&d_cnt),
+                std::sync::Arc::clone(&l_cnt),
+                std::sync::Arc::clone(&ttl_cfg),
+            );
+            tokio::spawn(async move {
+                let mut socket = BufReader::new(socket);
+                let mut length = None;
+                loop {
+                    let mut line = String::new();
+                    if socket.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((n, v)) = line.split_once(':')
+                        && n.eq_ignore_ascii_case("content-length")
+                    {
+                        length = v.trim().parse::<usize>().ok();
+                    }
+                }
+                let Some(len) = length else { return };
+                let mut body = vec![0; len];
+                if socket.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                let Ok(req) = serde_json::from_slice::<Value>(&body) else {
+                    return;
+                };
+                let result = match req["method"].as_str().unwrap_or("") {
+                    "server/discover" => {
+                        d_cnt.fetch_add(1, Ordering::SeqCst);
+                        json!({
+                            "resultType":"complete","supportedVersions":["2026-07-28"],
+                            "capabilities":{"tools":{}},"ttlMs":0,"cacheScope":"private"
+                        })
+                    }
+                    "tools/list" => {
+                        l_cnt.fetch_add(1, Ordering::SeqCst);
+                        json!({
+                            "resultType":"complete",
+                            "ttlMs": ttl_cfg.load(Ordering::SeqCst),
+                            "cacheScope":"private",
+                            "tools":[{"name":"ping","inputSchema":{"type":"object"}}]
+                        })
+                    }
+                    _ => return,
+                };
+                let resp = json!({"jsonrpc":"2.0","id":req["id"],"result":result}).to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                    resp.len()
+                );
+                let _ = socket.write_all(http.as_bytes()).await;
+            });
+        }
+    });
+
+    let clock = crate::cache::FakeClock::new();
+    let warm_cfg = mcp_doc(json!({"servers":{"warm":{"url":url}}}));
+    let dyn_cfg = mcp_doc(json!({"servers":{"dyn_short":{"url":url}}}));
+    let plugin = Mcp::load_with_clock(&warm_cfg, clock.clone()).unwrap();
+    assert!(plugin.pool.is_pinned("warm"));
+    assert!(!plugin.pool.is_pinned("dyn_short"));
+
+    timeout(Duration::from_secs(10), async {
+        // Warmup runs with zero owners; preparing reuses it without extra list.
+        let p0 = catalog_for(&plugin, &warm_cfg);
+        p0.prepare(Preparation::Required, &warm_cfg)
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(lists.load(Ordering::SeqCst), 1);
+        drop(p0);
+        // Release the owner by dropping pack, run, host inside catalog_for already happened.
+        clock.advance(Duration::from_secs(30));
+        let (_, aborts) = plugin.pool.reap_due();
+        assert!(aborts.is_empty());
+        assert_eq!(discovers.load(Ordering::SeqCst), 1);
+
+        // At 90s idle, connection closes at 60s; 5-minute TTL-only catalog survives.
+        clock.advance(Duration::from_secs(60));
+        let (_, aborts) = plugin.pool.reap_due();
+        for a in aborts {
+            a.abort();
+        }
+        assert_eq!(discovers.load(Ordering::SeqCst), 1); // idle expiry sends zero traffic
+        let p90 = catalog_for(&plugin, &warm_cfg);
+        p90.prepare(Preparation::Required, &warm_cfg)
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(discovers.load(Ordering::SeqCst), 2);
+        assert_eq!(lists.load(Ordering::SeqCst), 1); // skipped tools/list!
+        drop(p90);
+
+        // Dynamic server with 30s TTL: at 90s idle it refreshes tools/list.
+        ttl_ms.store(30_000, Ordering::SeqCst);
+        let d0 = catalog_for(&plugin, &dyn_cfg);
+        d0.prepare(Preparation::Required, &dyn_cfg)
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(lists.load(Ordering::SeqCst), 2);
+        drop(d0);
+        clock.advance(Duration::from_secs(90));
+        for a in plugin.pool.reap_due().1 {
+            a.abort();
+        }
+        let d90 = catalog_for(&plugin, &dyn_cfg);
+        d90.prepare(Preparation::Required, &dyn_cfg)
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(lists.load(Ordering::SeqCst), 3);
+        drop(d90);
+
+        // At 200s idle, dynamic catalog is evicted while pinned warm slot remains.
+        clock.advance(Duration::from_secs(200));
+        for a in plugin.pool.reap_due().1 {
+            a.abort();
+        }
+        assert!(plugin.pool.is_pinned("warm"));
+        assert_eq!(plugin.pool.snapshot_counts(), (0, 1, 0));
+    })
+    .await
+    .unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn stdio_fake_clock_90s_reuses_fresh_ttl_and_refreshes_list_changed() {
+    use tokio::time::{Duration, timeout};
+    let Some(python) = ["python3", "python"].into_iter().find_map(|bin| {
+        let out = std::process::Command::new(if cfg!(windows) { "where.exe" } else { "which" })
+            .arg(bin)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let line = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()?
+            .trim()
+            .to_owned();
+        (!line.is_empty()).then_some(line)
+    }) else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let counts = dir.path().join("counts.txt");
+    let script = dir.path().join("srv.py");
+    std::fs::write(
+        &script,
+        r#"import json, sys, pathlib
+log = pathlib.Path(sys.argv[1])
+list_changed = sys.argv[2] == "1"
+def bump(kind):
+    with log.open("a", encoding="utf-8") as f: f.write(kind + "\n")
+bump("launch")
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    req = json.loads(line)
+    m = req.get("method", "")
+    rid = req.get("id")
+    if rid is None: continue
+    if m == "server/discover":
+        bump("discover")
+        caps = {"tools": {"listChanged": True} if list_changed else {}}
+        res = {"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":caps,"ttlMs":0,"cacheScope":"private"}
+    elif m == "tools/list":
+        bump("list")
+        res = {"resultType":"complete","ttlMs":300000,"cacheScope":"private","tools":[{"name":"ping","inputSchema":{"type":"object"}}]}
+    elif m == "subscriptions/listen":
+        bump("subscribe")
+        res = {"resultType":"complete"}
+    else:
+        continue
+    sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":res}) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    let count = |kind: &str| {
+        std::fs::read_to_string(&counts)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| *l == kind)
+            .count()
+    };
+
+    for list_changed in [false, true] {
+        let _ = std::fs::remove_file(&counts);
+        let cfg = mcp_doc(json!({"resolvedServers":{"local":{
+            "command": python,
+            "args": [script.to_str().unwrap(), counts.to_str().unwrap(), if list_changed { "1" } else { "0" }],
+            "cwd": dir.path().to_str().unwrap()
+        }}}));
+        let clock = crate::cache::FakeClock::new();
+        let plugin = Mcp::load_with_clock(&cfg, clock.clone()).unwrap();
+        timeout(Duration::from_secs(10), async {
+            let p0 = catalog_for(&plugin, &cfg);
+            p0.prepare(Preparation::Required, &cfg)
+                .unwrap()
+                .await
+                .unwrap();
+            assert_eq!(count("launch"), 1);
+            assert_eq!(count("list"), 1);
+            drop(p0);
+            clock.advance(Duration::from_secs(90));
+            for a in plugin.pool.reap_due().1 {
+                a.abort();
+            }
+            let p90 = catalog_for(&plugin, &cfg);
+            p90.prepare(Preparation::Required, &cfg)
+                .unwrap()
+                .await
+                .unwrap();
+            assert_eq!(count("launch"), 2);
+            assert_eq!(count("discover"), 2);
+            assert_eq!(count("list"), if list_changed { 2 } else { 1 });
+            if list_changed {
+                assert_eq!(count("subscribe"), 2);
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_hosts_distinct_creds_and_a_b_a_revert_via_plugin_api() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut socket = BufReader::new(socket);
+                let mut length = None;
+                let mut auth = String::new();
+                loop {
+                    let mut line = String::new();
+                    if socket.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((n, v)) = line.split_once(':') {
+                        if n.eq_ignore_ascii_case("content-length") {
+                            length = v.trim().parse::<usize>().ok();
+                        } else if n.eq_ignore_ascii_case("authorization") {
+                            auth = v.trim().to_owned();
+                        }
+                    }
+                }
+                let Some(len) = length else { return };
+                let mut body = vec![0; len];
+                if socket.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                let Ok(req) = serde_json::from_slice::<Value>(&body) else {
+                    return;
+                };
+                let result = match req["method"].as_str().unwrap_or("") {
+                    "server/discover" => json!({
+                        "resultType":"complete","supportedVersions":["2026-07-28"],
+                        "capabilities":{"tools":{}},"ttlMs":0,"cacheScope":"private"
+                    }),
+                    "tools/list" => json!({
+                        "resultType":"complete","ttlMs":60000,"cacheScope":"private",
+                        "tools":[{"name":if auth.contains("token-b") { "tool_b" } else { "tool_a" },"inputSchema":{"type":"object"}}]
+                    }),
+                    "tools/call" => json!({
+                        "content":[{"type":"text","text":if auth.contains("token-b") { "ok_b" } else { "ok_a" }}]
+                    }),
+                    _ => return,
+                };
+                let resp = json!({"jsonrpc":"2.0","id":req["id"],"result":result}).to_string();
+                let http = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                    resp.len()
+                );
+                let _ = socket.write_all(http.as_bytes()).await;
+            });
+        }
+    });
+
+    let cfg_a = mcp_doc(
+        json!({"resolvedServers":{"demo":{"url":url,"headers":{"Authorization":"Bearer token-a"}}}}),
+    );
+    let cfg_b = mcp_doc(
+        json!({"resolvedServers":{"demo":{"url":url,"headers":{"Authorization":"Bearer token-b"}}}}),
+    );
+    // Exercise the full ABI 0.15 testing Host (load -> attach_with -> begin_run_with -> new_pack_with -> call).
+    let loaded = runvil_plugin_sdk::testing::load_with::<Mcp>("{}").unwrap();
+    let host_a = loaded.attach_with(&cfg_a).unwrap();
+    let host_b = loaded.attach_with(&cfg_b).unwrap();
+    let run_a1 = host_a.begin_run_with(&cfg_a).unwrap();
+    let pack_a1 = run_a1
+        .new_pack_with("runvil/mcp", &cfg_a)
+        .unwrap()
+        .with_resources(cfg_a.clone());
+    assert!(pack_a1.tools().iter().any(|t| t.name == "demo__tool_a"));
+    let run_b = host_b.begin_run_with(&cfg_b).unwrap();
+    let pack_b = run_b
+        .new_pack_with("runvil/mcp", &cfg_b)
+        .unwrap()
+        .with_resources(cfg_b.clone());
+    assert!(pack_b.tools().iter().any(|t| t.name == "demo__tool_b"));
+    // Rotate Host A -> B -> A: Host A's old A route is superseded while Host B stays unaffected.
+    let run_a2 = host_a.begin_run_with(&cfg_b).unwrap();
+    let pack_a2 = run_a2
+        .new_pack_with("runvil/mcp", &cfg_b)
+        .unwrap()
+        .with_resources(cfg_b.clone());
+    assert!(pack_a2.tools().iter().any(|t| t.name == "demo__tool_b"));
+    let run_a3 = host_a.begin_run_with(&cfg_a).unwrap();
+    let pack_a3 = run_a3
+        .new_pack_with("runvil/mcp", &cfg_a)
+        .unwrap()
+        .with_resources(cfg_a.clone());
+    assert!(pack_a3.tools().iter().any(|t| t.name == "demo__tool_a"));
+    // Host A's old tool_a call is rejected (superseded epoch), while Host B's tool_b still dispatches.
+    assert!(pack_a1.call("demo__tool_a", "{}").unwrap().is_err());
+    let b_res = pack_b.call("demo__tool_b", "{}").unwrap();
+    assert!(b_res.is_ok(), "pack_b failed: {b_res:?}");
+    let b_out = b_res.unwrap();
+    assert!(b_out.text().contains("ok_b"));
+    let a3_out = pack_a3.call("demo__tool_a", "{}").unwrap().unwrap();
+    assert!(a3_out.text().contains("ok_a"));
+    server.abort();
 }

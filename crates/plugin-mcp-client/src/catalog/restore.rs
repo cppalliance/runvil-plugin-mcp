@@ -199,7 +199,7 @@ impl Access {
             if key != local_name(namespace, name) {
                 return Err(invalid());
             }
-            catalog.insert(namespace, identity, tool)?;
+            catalog.insert(namespace, identity, None, tool)?;
         }
         if listings.len() > MAX_SERVERS {
             return Err(invalid());

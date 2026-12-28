@@ -701,7 +701,7 @@ return result.values[1]
             "mcp:describe(server, name)", "input_schema", "output_schema",
             *(f"mcp/{name}" for name in SCRIPT_HELPERS),
             "mcp:offer(", "mcp:offer_dynamic(", "mcp/structured", "structuredContent", "isError",
-            "RUNVIL_MCP_CONFIG", "mcpResolvedServers", "runvil.toml", "mcpDeferred",
+            "RUNVIL_MCP_CONFIG", "runvil/mcp", "resolvedServers", "runvil.toml", "deferred",
             MODERN, LEGACY, "2024-11-05", "2 minutes", "5 minutes", "8 MiB",
             "Offline replay", "cancellation", "authorization challenge",
             "startupTimeout", "callTimeout", "maxConcurrentCalls", "queueCapacity", "maxResultBytes",
@@ -1085,7 +1085,7 @@ return tools.call("mcp/remote__other")
             self.assertIn("unknown or unavailable MCP namespace or tool", error)
             self.assertNotIn("tools/call", server.methods)
 
-    def test_unselected_http_server_never_connects(self):
+    def test_unselected_http_server_warms_without_allowing_calls(self):
         with http_server() as server:
             self.configure(server)
             (self.workspace / "runvil.toml").write_text(
@@ -1095,7 +1095,9 @@ return tools.call("mcp/remote__other")
             (self.workspace / "client.md").write_text(prompt, encoding="utf8")
             output = self.invoke("--workspace", "prompts", "client.md", "--plugin", LIB)
             self.assertIn("hello from stdio", output)
-            self.assertEqual(server.methods, [])
+            # Load warms configured servers with zero owners, while allowed=["demo"]
+            # prevents any prompt from calling the unselected server.
+            self.assertNotIn("tools/call", server.methods)
 
 
 @unittest.skipUnless(TASK_AGENT, "set RUNVIL_TEST_TASK_AGENT to the Agent with linked task storage")
@@ -1281,7 +1283,10 @@ return answer.text
             reference = self.start(server)
             self.policy.write_text('[mcp]\nservers = ["demo"]\n', encoding="utf8")
             self.reject(reference)
-            self.assertEqual(len(server.methods), 3)
+            # Load warms configured servers with zero owners, while allowed=["demo"]
+            # prevents the second process from polling tasks/get or calling tools.
+            self.assertNotIn("tasks/get", server.methods[3:])
+            self.assertNotIn("tools/call", server.methods[3:])
             lines = (self.root / "stdio-requests.jsonl").read_text(encoding="ascii").splitlines()
             self.assertEqual([json.loads(line)["method"] for line in lines], ["server/discover", "tools/list"])
 

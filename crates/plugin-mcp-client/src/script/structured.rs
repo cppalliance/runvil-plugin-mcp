@@ -107,19 +107,35 @@ pub(super) fn resolve<'a>(
     Ok((route, request.arguments))
 }
 
-async fn dispatch(access: &Access, route: &Route, tasks: bool) -> Result<Dispatch, ToolError> {
+async fn dispatch(
+    access: &Access,
+    route: &Route,
+    tasks: bool,
+    resources: &str,
+) -> Result<Dispatch, ToolError> {
+    let conn_key = route.conn_key.as_ref().ok_or_else(unavailable)?;
     access
-        .dispatch(&route.namespace, &route.identity, |ready| {
-            (!tasks
-                || ready
-                    .peer
-                    .peer_info()
-                    .is_some_and(|info| profile::supports_tasks(&info)))
-                && ready
-                    .catalog
-                    .get(&route.name)
-                    .is_some_and(|info| info.input_schema == route.tool.input_schema)
-        })
+        .dispatch(
+            crate::catalog::DispatchTarget {
+                namespace: &route.namespace,
+                identity: &route.identity,
+                conn_key,
+                expected_gen: route.conn_gen,
+                expected_epochs: (route.host_epoch, route.run_epoch),
+            },
+            resources,
+            |ready| {
+                (!tasks
+                    || ready
+                        .peer
+                        .peer_info()
+                        .is_some_and(|info| profile::supports_tasks(&info)))
+                    && ready
+                        .catalog
+                        .get(&route.name)
+                        .is_some_and(|info| info.input_schema == route.tool.input_schema)
+            },
+        )
         .await
 }
 
@@ -128,12 +144,12 @@ pub(super) async fn call(
     snapshot: &RunCatalog,
     helper: Helper,
     args: &str,
+    resources: &str,
 ) -> Result<String, ToolError> {
     let directory = || {
         access
             .servers
-            .receipt_dir
-            .clone()
+            .receipt_dir()
             .ok_or_else(|| failed("MCP task storage is disabled"))
     };
     if matches!(helper, Helper::ResumeTask) {
@@ -145,7 +161,7 @@ pub(super) async fn call(
         let request: Resume = serde_json::from_str(args)
             .map_err(|_| invalid("expected a local MCP task reference"))?;
         let dir = directory()?;
-        let runtime = access.servers.runtime.as_ref().ok_or_else(unavailable)?;
+        let runtime = access.servers.runtime_handle().ok_or_else(unavailable)?;
         let (lease, receipt) = runtime
             .spawn_blocking(move || Lease::open(&dir, &request.reference))
             .await
@@ -161,12 +177,17 @@ pub(super) async fn call(
         {
             return Err(unavailable());
         }
-        return task::resume(dispatch(access, route, true).await?, lease, receipt).await;
+        return task::resume(
+            dispatch(access, route, true, resources).await?,
+            lease,
+            receipt,
+        )
+        .await;
     }
 
     let (route, arguments) = resolve(snapshot, helper.name(), args)?;
     if matches!(helper, Helper::Structured) {
-        return dispatch(access, route, false)
+        return dispatch(access, route, false, resources)
             .await?
             .call(route.name.clone(), arguments, Format::Structured)
             .await;
@@ -184,7 +205,7 @@ pub(super) async fn call(
         None
     };
     task::submit(
-        dispatch(access, route, true).await?,
+        dispatch(access, route, true, resources).await?,
         route.name.clone(),
         arguments,
         storage,
@@ -203,6 +224,7 @@ mod tests {
             .insert(
                 "demo",
                 &"a".repeat(64),
+                None,
                 ToolInfo::new("greet", "Greet", json!({})),
             )
             .unwrap();

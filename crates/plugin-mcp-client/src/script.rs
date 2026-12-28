@@ -420,6 +420,7 @@ pub(crate) async fn call(
     caller: Caller,
     name: &str,
     args: &str,
+    resources: &str,
 ) -> Result<String, ToolError> {
     let helper = Helper::parse(name).ok_or_else(|| invalid("unknown MCP operation"))?;
     if !matches!(caller, Caller::Script) || !snapshot.has_helper(helper.name()) {
@@ -429,13 +430,15 @@ pub(crate) async fn call(
         helper,
         Helper::Structured | Helper::Task | Helper::ResumeTask | Helper::StartTask
     ) {
-        return structured::call(access, snapshot, helper, args).await;
+        return structured::call(access, snapshot, helper, args, resources).await;
     }
     let (namespace, operation) = Operation::parse(name, args)?;
     let identity = snapshot
         .targets
         .get(&namespace)
         .ok_or_else(|| invalid("unknown or unavailable MCP server"))?;
+    let (conn_key, conn_gen, host_epoch, run_epoch) =
+        snapshot.conn_keys.get(&namespace).ok_or_else(unavailable)?;
     let profile = snapshot.profiles.get(&namespace).ok_or_else(unavailable)?;
     if !operation.supported(&profile.capabilities) {
         return Err(invalid(
@@ -443,12 +446,21 @@ pub(crate) async fn call(
         ));
     }
     let dispatch = access
-        .dispatch(&namespace, identity, |ready| {
-            ready
-                .peer
-                .peer_info()
-                .is_some_and(|info| operation.supported(&Capabilities::from(&info.capabilities)))
-        })
+        .dispatch(
+            crate::catalog::DispatchTarget {
+                namespace: &namespace,
+                identity,
+                conn_key,
+                expected_gen: *conn_gen,
+                expected_epochs: (*host_epoch, *run_epoch),
+            },
+            resources,
+            |ready| {
+                ready.peer.peer_info().is_some_and(|info| {
+                    operation.supported(&Capabilities::from(&info.capabilities))
+                })
+            },
+        )
         .await?;
     dispatch
         .execute(|peer, limit| operation.execute(peer, limit))
@@ -466,6 +478,7 @@ mod tests {
             .insert(
                 "demo",
                 &"a".repeat(64),
+                None,
                 ToolInfo::new("greet", "Greet", json!({})),
             )
             .unwrap();
@@ -502,8 +515,35 @@ mod tests {
                 structured::START,
             ]
         );
+        let pool = std::sync::Arc::new(crate::cache::Pool::new(
+            std::sync::Arc::new(crate::cache::RealClock::new()),
+            std::collections::BTreeSet::new(),
+        ));
+        let servers = std::sync::Arc::new(crate::server::Servers::new(
+            std::sync::Arc::clone(&pool),
+            None,
+            None,
+        ));
+        let host_owner = pool.register_owner(None);
+        let run_owner = pool.register_owner(Some(host_owner));
         let access = Access {
-            servers: std::sync::Arc::default(),
+            run: std::sync::Arc::new(crate::plugin::RunState {
+                owner_id: run_owner,
+                host: std::sync::Arc::new(crate::plugin::HostState {
+                    owner_id: host_owner,
+                    pool: std::sync::Arc::clone(&pool),
+                    servers: std::sync::Arc::clone(&servers),
+                    runtime_init: std::sync::Arc::new(|| {
+                        Err(runvil_plugin_sdk::Refusal::new("unused"))
+                    }),
+                    task_scope: None,
+                    allowed: std::collections::BTreeSet::new(),
+                    inherit_offline: true,
+                }),
+                seq: std::sync::atomic::AtomicU64::new(0),
+            }),
+            pool,
+            servers,
             allowed: std::collections::BTreeSet::new(),
             task_scope: None,
             inherit_offline: true,
@@ -515,6 +555,7 @@ mod tests {
                 Caller::Model,
                 helper.name(),
                 r#"{"server":"demo","tool":"greet"}"#,
+                "{}",
             )
             .await
             .unwrap_err();

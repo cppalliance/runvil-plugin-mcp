@@ -16,6 +16,8 @@ pub(crate) struct Policy {
     pub startup: Duration,
     call: Duration,
     result_bytes: usize,
+    max_concurrent: u64,
+    queue_capacity: u64,
     gate: Option<Gate>,
 }
 
@@ -31,12 +33,23 @@ impl Default for Policy {
             startup: DEFAULT_STARTUP,
             call: DEFAULT_CALL,
             result_bytes: RV_MAX_RESULT,
+            max_concurrent: 0,
+            queue_capacity: 0,
             gate: None,
         }
     }
 }
 
 impl Policy {
+    pub(crate) fn fingerprint_into(&self, digest: &mut sha2::Sha256) {
+        use sha2::Digest;
+        digest.update(self.startup.as_secs().to_be_bytes());
+        digest.update(self.call.as_secs().to_be_bytes());
+        digest.update((self.result_bytes as u64).to_be_bytes());
+        digest.update(self.max_concurrent.to_be_bytes());
+        digest.update(self.queue_capacity.to_be_bytes());
+    }
+
     pub(crate) fn parse(entry: &Value) -> Result<Self, &'static str> {
         let mut policy = Self::default();
         let seconds = |value: &Value| value.as_u64().filter(|v| (1..=86_400).contains(v));
@@ -69,6 +82,8 @@ impl Policy {
                     .filter(|n| *n <= 65535)
                     .ok_or("queueCapacity must be an integer from 0 to 65535")?,
             };
+            policy.max_concurrent = running;
+            policy.queue_capacity = queued;
             policy.gate = Some(Gate {
                 admitted: Arc::new(Semaphore::new((running + queued) as usize)),
                 running: Arc::new(Semaphore::new(running as usize)),

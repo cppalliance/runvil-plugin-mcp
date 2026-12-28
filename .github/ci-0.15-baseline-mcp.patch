@@ -1,0 +1,118 @@
+diff --git a/crates/plugin-mcp-client/Cargo.toml b/crates/plugin-mcp-client/Cargo.toml
+index 04649d9..2ce5e34 100644
+--- a/crates/plugin-mcp-client/Cargo.toml
++++ b/crates/plugin-mcp-client/Cargo.toml
+@@ -15,7 +15,7 @@ export = []
+ [dependencies]
+ aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
+ jiff = { version = "1", default-features = false, features = ["std"] }
+-runvil-plugin-sdk = { git = "https://github.com/cppalliance/runvil-plugin-api", rev = "71ec7c01a1301587c0e1ae07197a781739fe290a", version = "0.14.0" }
++runvil-plugin-sdk = { git = "https://github.com/cppalliance/runvil-plugin-api", rev = "5102769e4b08fb866d04d75b9df5bf2f65e1cc98", version = "0.15.0" }
+ rmcp = { version = "=3.17.0", default-features = false, features = ["client", "transport-streamable-http-client-reqwest", "reqwest", "transport-child-process"] }
+ reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "system-proxy"] }
+ tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "process", "sync"] }
+diff --git a/crates/plugin-mcp-client/src/catalog.rs b/crates/plugin-mcp-client/src/catalog.rs
+index 3ce63f4..ce438b2 100644
+--- a/crates/plugin-mcp-client/src/catalog.rs
++++ b/crates/plugin-mcp-client/src/catalog.rs
+@@ -91,7 +91,7 @@ pub(crate) struct Access {
+ }
+ 
+ impl PluginHost for Access {
+-    fn begin_run(&self) -> Result<Box<dyn PluginRun>, Refusal> {
++    fn begin_run(&self, _resources: &str) -> Result<Box<dyn PluginRun>, Refusal> {
+         // Agent can attach a default Host before choosing a workspace. Only
+         // the Host that runs should warm connections for its optional Pack.
+         if !self.servers.deferred {
+@@ -102,7 +102,7 @@ impl PluginHost for Access {
+ }
+ 
+ impl PluginRun for Access {
+-    fn new_pack(&self, _: &str) -> Result<Box<dyn Pack>, Refusal> {
++    fn new_pack(&self, _: &str, _resources: &str) -> Result<Box<dyn Pack>, Refusal> {
+         Ok(Box::new(Catalog {
+             access: self.clone(),
+             snapshot: Arc::default(),
+@@ -310,7 +310,11 @@ struct Catalog {
+ }
+ 
+ impl Pack for Catalog {
+-    fn prepare(&self, mode: Preparation) -> Option<BoxFuture<'static, Result<Value, Refusal>>> {
++    fn prepare(
++        &self,
++        mode: Preparation,
++        _resources: &str,
++    ) -> Option<BoxFuture<'static, Result<Value, Refusal>>> {
+         let access = self.access.clone();
+         let target = Arc::clone(&self.snapshot);
+         Some(Box::pin(async move {
+diff --git a/crates/plugin-mcp-client/src/plugin.rs b/crates/plugin-mcp-client/src/plugin.rs
+index 4729f8a..d10cf11 100644
+--- a/crates/plugin-mcp-client/src/plugin.rs
++++ b/crates/plugin-mcp-client/src/plugin.rs
+@@ -56,17 +56,32 @@ impl Plugin for Mcp {
+         )
+         .help(include_str!("../../../docs/plugin-mcp.md"))];
+ 
+-    fn load() -> Result<Self, Refusal> {
+-        Self::load_with("{}")
+-    }
+-
+-    fn load_with(credentials: &str) -> Result<Self, Refusal> {
++    fn load(resources: &str) -> Result<Self, Refusal> {
++        let root: Value = serde_json::from_str(resources)
++            .map_err(|_| Refusal::new("invalid startup resources"))?;
++        let mut legacy = serde_json::Map::new();
++        if let Some(mcp) = root.get("runvil/mcp").and_then(Value::as_object) {
++            if let Some(v) = mcp.get("deferred") {
++                legacy.insert("mcpDeferred".into(), v.clone());
++            }
++            if let Some(v) = mcp.get("taskDirectory") {
++                legacy.insert("mcpTaskDirectory".into(), v.clone());
++            }
++            if let Some(v) = mcp.get("servers") {
++                legacy.insert("mcpServers".into(), v.clone());
++            }
++            if let Some(v) = mcp.get("resolvedServers") {
++                legacy.insert("mcpResolvedServers".into(), v.clone());
++            }
++        }
++        let credentials = serde_json::to_string(&legacy)
++            .map_err(|_| Refusal::new("invalid startup resources"))?;
+         let Credentials {
+             deferred,
+             receipt_dir,
+             file_servers: entries,
+             resolved_servers: resolved_entries,
+-        } = Credentials::parse(credentials)?;
++        } = Credentials::parse(&credentials)?;
+         if entries.len().saturating_add(resolved_entries.len()) > catalog::MAX_SERVERS {
+             return Err(Refusal::new("too many MCP servers"));
+         }
+@@ -168,13 +183,19 @@ impl Plugin for Mcp {
+         })
+     }
+ 
+-    fn attach_host(&self) -> Result<Option<Box<dyn PluginHost>>, Refusal> {
+-        self.attach_with("{}")
+-    }
+-
+-    fn attach_with(&self, settings: &str) -> Result<Option<Box<dyn PluginHost>>, Refusal> {
+-        let value: Value =
+-            serde_json::from_str(settings).map_err(|_| Refusal::new("invalid MCP settings"))?;
++    fn attach_host(&self, resources: &str) -> Result<Option<Box<dyn PluginHost>>, Refusal> {
++        let root: Value =
++            serde_json::from_str(resources).map_err(|_| Refusal::new("invalid MCP settings"))?;
++        let mut legacy = serde_json::Map::new();
++        if let Some(mcp) = root.get("runvil/mcp").and_then(Value::as_object) {
++            if let Some(v) = mcp.get("allowed") {
++                legacy.insert("servers".into(), v.clone());
++            }
++            if let Some(v) = mcp.get("taskScope") {
++                legacy.insert("taskScope".into(), v.clone());
++            }
++        }
++        let value = Value::Object(legacy);
+         let settings = value
+             .as_object()
+             .ok_or_else(|| Refusal::new("MCP settings require an object"))?;

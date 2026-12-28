@@ -1020,8 +1020,8 @@ dependencies = [
 
 [[package]]
 name = "runvil-plugin-sdk"
-version = "0.14.0"
-source = "git+https://github.com/cppalliance/runvil-plugin-api?rev=71ec7c01a1301587c0e1ae07197a781739fe290a#71ec7c01a1301587c0e1ae07197a781739fe290a"
+version = "0.15.0"
+source = "git+https://github.com/cppalliance/runvil-plugin-api?rev=5102769e4b08fb866d04d75b9df5bf2f65e1cc98#5102769e4b08fb866d04d75b9df5bf2f65e1cc98"
 dependencies = [
  "runvil-plugin-sys",
  "serde",
@@ -1030,8 +1030,8 @@ dependencies = [
 
 [[package]]
 name = "runvil-plugin-sys"
-version = "0.14.0"
-source = "git+https://github.com/cppalliance/runvil-plugin-api?rev=71ec7c01a1301587c0e1ae07197a781739fe290a#71ec7c01a1301587c0e1ae07197a781739fe290a"
+version = "0.15.0"
+source = "git+https://github.com/cppalliance/runvil-plugin-api?rev=5102769e4b08fb866d04d75b9df5bf2f65e1cc98#5102769e4b08fb866d04d75b9df5bf2f65e1cc98"
 
 [[package]]
 name = "rustc-hash"

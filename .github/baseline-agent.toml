@@ -1,0 +1,3 @@
+# Cargo resolves this path from the parent of the config directory.
+[patch."https://github.com/cppalliance/runvil-plugin-mcp"]
+plugin-mcp-client = { path = "../mcp-baseline/crates/plugin-mcp-client" }

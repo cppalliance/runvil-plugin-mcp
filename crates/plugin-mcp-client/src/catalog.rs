@@ -1,28 +1,30 @@
-//! Frozen per-run MCP catalogs, Host permissions, tool routing, and Pack execution.
+//! Run-local MCP catalog snapshots, frozen routes, and pre-dispatch validation.
 
 mod restore;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
 use runvil_plugin_sdk::{
-    BoxFuture, LuaError, LuaPrelude, LuaValue, Pack, PluginHost, PluginRun, Preparation, Refusal,
-    RenderContext, ToolCall, ToolError, ToolErrorKind, ToolInfo, ToolOutput, sys,
+    BoxFuture, LuaError, LuaPrelude, LuaValue, Pack, Preparation, Refusal, RenderContext, ToolCall,
+    ToolError, ToolErrorKind, ToolInfo, ToolOutput, sys,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::cache::{ConnKey, Pool};
+use crate::plugin::{Config, RunState};
+use crate::profile::Profile;
+use crate::server::{Dispatch, Format, Ready, Server, Servers, State};
+use crate::{prelude, script};
+
 #[cfg(test)]
 pub(crate) use restore::{PROFILES, TARGETS};
 
-use crate::prelude;
-use crate::profile::Profile;
-use crate::script;
-use crate::server::{Dispatch, Format, Ready, Servers, State};
-
 pub(crate) const MAX_SERVERS: usize = 128;
-pub(crate) const MAX_TOOLS: usize = 1_000;
+const MAX_TOOLS: usize = 1000;
 const MAX_CATALOG_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RUN_TOOLS: usize = 4096;
 const MAX_RUN_BYTES: usize = 8 * 1024 * 1024;
@@ -82,38 +84,38 @@ impl ListingBudget {
     }
 }
 
+/// Active-operation guard that keeps an idle connection alive until a call finishes.
+pub(crate) struct OpGuard {
+    pool: Arc<Pool>,
+    key: ConnKey,
+    generation: u64,
+}
+
+impl Drop for OpGuard {
+    fn drop(&mut self) {
+        self.pool.end_op(&self.key, self.generation);
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Access {
+    pub(crate) run: Arc<RunState>,
+    pub(crate) pool: Arc<Pool>,
     pub(crate) servers: Arc<Servers>,
-    pub(crate) allowed: BTreeSet<String>,
     pub(crate) task_scope: Option<String>,
+    pub(crate) allowed: BTreeSet<String>,
     pub(crate) inherit_offline: bool,
 }
 
-impl PluginHost for Access {
-    fn begin_run(&self) -> Result<Box<dyn PluginRun>, Refusal> {
-        // Agent can attach a default Host before choosing a workspace. Only
-        // the Host that runs should warm connections for its optional Pack.
-        if !self.servers.deferred {
-            self.start_selected();
-        }
-        Ok(Box::new(self.clone()))
-    }
-}
-
-impl PluginRun for Access {
-    fn new_pack(&self, _: &str) -> Result<Box<dyn Pack>, Refusal> {
-        Ok(Box::new(Catalog {
-            access: self.clone(),
-            snapshot: Arc::default(),
-        }))
-    }
-}
-
+#[derive(Clone)]
 pub(crate) struct Route {
     pub(crate) namespace: String,
     pub(crate) name: String,
     pub(crate) identity: String,
+    pub(crate) conn_key: Option<ConnKey>,
+    pub(crate) conn_gen: u64,
+    pub(crate) host_epoch: u64,
+    pub(crate) run_epoch: u64,
     pub(crate) tool: ToolInfo,
 }
 
@@ -126,6 +128,7 @@ pub(crate) struct RunCatalog {
     pub(crate) targets: BTreeMap<String, String>,
     pub(crate) helpers: Vec<ToolInfo>,
     pub(crate) task_recovery: bool,
+    pub(crate) conn_keys: BTreeMap<String, (ConnKey, u64, u64, u64)>,
     bytes: usize,
 }
 
@@ -144,6 +147,7 @@ impl RunCatalog {
         &mut self,
         namespace: &str,
         identity: &str,
+        conn: Option<(ConnKey, u64, u64, u64)>,
         mut tool: ToolInfo,
     ) -> Result<(), Refusal> {
         let local = local_name(namespace, &tool.name);
@@ -153,10 +157,18 @@ impl RunCatalog {
         if self.bytes > MAX_RUN_BYTES || self.routes.len() >= MAX_RUN_TOOLS {
             return Err(Refusal::new("MCP catalog exceeds 8 MiB or 4096 tools"));
         }
+        let (conn_key, conn_gen, host_epoch, run_epoch) = match conn {
+            Some((k, g, he, re)) => (Some(k), g, he, re),
+            None => (None, 0, 0, 0),
+        };
         let route = Route {
             namespace: namespace.to_owned(),
             name,
             identity: identity.to_owned(),
+            conn_key,
+            conn_gen,
+            host_epoch,
+            run_epoch,
             tool,
         };
         if self.routes.insert(local, route).is_some() {
@@ -177,13 +189,19 @@ pub(crate) fn unavailable() -> ToolError {
     )
 }
 
+/// Frozen route binding checked before dispatch.
+pub(crate) struct DispatchTarget<'a> {
+    pub(crate) namespace: &'a str,
+    pub(crate) identity: &'a str,
+    pub(crate) conn_key: &'a ConnKey,
+    pub(crate) expected_gen: u64,
+    pub(crate) expected_epochs: (u64, u64),
+}
+
 impl Access {
     pub(crate) fn task_binding(&self, route: &Route) -> Result<[u8; 32], ToolError> {
-        let credentials = self
-            .servers
-            .task_bindings
-            .get(&route.namespace)
-            .ok_or_else(unavailable)?;
+        let key = route.conn_key.as_ref().ok_or_else(unavailable)?;
+        let credentials = self.servers.task_binding(key).ok_or_else(unavailable)?;
         let owner = (
             &self.task_scope,
             &route.namespace,
@@ -196,40 +214,69 @@ impl Access {
         Ok(binding.finalize().into())
     }
 
-    pub(crate) fn start_selected(&self) {
-        for server in self
-            .allowed
-            .iter()
-            .filter_map(|k| self.servers.connections.get(k))
-        {
-            server.start.notify_one();
-        }
-    }
+    pub(crate) async fn snapshot(
+        &self,
+        required: bool,
+        resources: &str,
+    ) -> Result<RunCatalog, Refusal> {
+        let config = Config::parse(resources)?;
+        let parsed = config.resolve_entries()?;
+        let allowed = config.effective_allowed()?;
 
-    pub(crate) async fn snapshot(&self, required: bool) -> Result<RunCatalog, Refusal> {
-        if self.servers.deferred {
-            self.start_selected();
+        // Apply interest delta strictly from the authoritative configured set,
+        // never from `allowed`.
+        let seq = self.run.seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut desired = BTreeMap::new();
+        let mut valid_servers: BTreeMap<String, (ConnKey, Arc<Server>)> = BTreeMap::new();
+        let mut failed_parse: BTreeMap<String, &'static str> = BTreeMap::new();
+        let mut to_ensure = Vec::new();
+        for (ns, res) in parsed {
+            match res {
+                Ok((key, dest, policy)) => {
+                    desired.insert(ns.clone(), key.clone());
+                    to_ensure.push((ns, key, dest, policy));
+                }
+                Err(msg) => {
+                    failed_parse.insert(ns, msg);
+                }
+            }
         }
-        let selected = self
-            .allowed
+        if !to_ensure.is_empty() {
+            let handle = (self.run.host.runtime_init)()?;
+            self.servers.set_runtime(handle);
+        }
+        let outcome = self.pool.update_owner(self.run.owner_id, seq, desired);
+        if outcome.stale {
+            return Err(Refusal::new("superseded MCP selection"));
+        }
+        for (ns, key, dest, policy) in to_ensure {
+            let start = allowed.contains(&ns) || !config.deferred;
+            let server = self.servers.ensure_server(key.clone(), dest, policy, start);
+            valid_servers.insert(ns, (key, server));
+        }
+
+        let selected: Vec<_> = allowed
             .iter()
-            .filter_map(|k| self.servers.connections.get(k));
-        futures_util::future::join_all(selected.clone().map(|s| s.prepare(required))).await;
+            .filter_map(|ns| valid_servers.get(ns).map(|(_, s)| Arc::clone(s)))
+            .collect();
+        futures_util::future::join_all(selected.iter().map(|s| s.prepare(required))).await;
         if required {
-            // A different server may still have been starting when the first
-            // one changed. Allow one shared catch-up, not an unbounded loop.
-            let invalidated = selected.filter(
+            let invalidated = selected.iter().filter(
                 |s| matches!(&*s.state.borrow(), State::Ready(ready) if ready.invalidated()),
             );
             futures_util::future::join_all(invalidated.map(|s| s.prepare(true))).await;
         }
         let mut catalog = RunCatalog {
-            task_recovery: self.servers.receipt_dir.is_some(),
+            task_recovery: self.servers.receipt_dir().is_some(),
             ..RunCatalog::default()
         };
         let mut failed = Vec::new();
-        for namespace in &self.allowed {
-            let Some(server) = self.servers.connections.get(namespace) else {
+        for namespace in &allowed {
+            if let Some(msg) = failed_parse.get(namespace) {
+                failed.push(format!("{namespace}: {msg}"));
+                continue;
+            }
+            let Some((conn_key, server)) = valid_servers.get(namespace) else {
                 continue;
             };
             let value = server.state.borrow();
@@ -249,6 +296,11 @@ impl Access {
             };
             ready.mark_used();
             let info = ready.peer.peer_info().ok_or_else(invalid)?;
+            let (host_epoch, run_epoch) = self.pool.epochs(self.run.owner_id, namespace);
+            let conn_tuple = (conn_key.clone(), server.generation, host_epoch, run_epoch);
+            catalog
+                .conn_keys
+                .insert(namespace.clone(), conn_tuple.clone());
             catalog
                 .profiles
                 .insert(namespace.clone(), Profile::new(&info, ready.catalog.len()));
@@ -256,10 +308,15 @@ impl Access {
                 .targets
                 .insert(namespace.clone(), server.identity.clone());
             for original in ready.catalog.values() {
-                catalog.insert(namespace, &server.identity, (**original).clone())?;
+                catalog.insert(
+                    namespace,
+                    &server.identity,
+                    Some(conn_tuple.clone()),
+                    (**original).clone(),
+                )?;
             }
         }
-        if required && !failed.is_empty() && failed.len() == self.allowed.len() {
+        if required && !failed.is_empty() && failed.len() == allowed.len() {
             return Err(Refusal::new(failed.join(", ")));
         }
         catalog.add_helpers(None)?;
@@ -268,16 +325,44 @@ impl Access {
 
     pub(crate) async fn dispatch(
         &self,
-        namespace: &str,
-        identity: &str,
+        target: DispatchTarget<'_>,
+        call_resources: &str,
         check: impl FnOnce(&Ready) -> bool,
     ) -> Result<Dispatch, ToolError> {
-        let server = self
-            .servers
-            .connections
-            .get(namespace)
-            .ok_or_else(unavailable)?;
-        if !self.allowed.contains(namespace) || server.identity != identity {
+        let DispatchTarget {
+            namespace,
+            identity,
+            conn_key,
+            expected_gen,
+            expected_epochs,
+        } = target;
+        let config = Config::parse(call_resources).map_err(|_| unavailable())?;
+        let allowed = config.effective_allowed().map_err(|_| unavailable())?;
+        if !allowed.contains(namespace) {
+            return Err(unavailable());
+        }
+        let entries = config.resolve_entries().map_err(|_| unavailable())?;
+        let Some(Ok((current_key, _, _))) = entries.get(namespace) else {
+            return Err(unavailable());
+        };
+        if current_key != conn_key {
+            return Err(unavailable());
+        }
+        let (host_epoch, run_epoch) = self.pool.epochs(self.run.owner_id, namespace);
+        if (host_epoch, run_epoch) != expected_epochs {
+            return Err(unavailable());
+        }
+        let op_gen = self.pool.begin_op(conn_key).ok_or_else(unavailable)?;
+        let op_guard = OpGuard {
+            pool: Arc::clone(&self.pool),
+            key: conn_key.clone(),
+            generation: op_gen,
+        };
+        if op_gen != expected_gen {
+            return Err(unavailable());
+        }
+        let server = self.servers.get(conn_key).ok_or_else(unavailable)?;
+        if server.identity != identity || server.generation != expected_gen {
             return Err(unavailable());
         }
         // Queue before borrowing the peer. It may be replaced while waiting.
@@ -294,31 +379,48 @@ impl Access {
             return Err(unavailable());
         };
         if !check(ready) {
+            // Mark the listing invalid so the next explicit selection refreshes.
+            self.pool.mark_catalog_gap(conn_key, false);
             return Err(unavailable());
         }
         Ok(Dispatch {
-            runtime: self.servers.runtime.clone().ok_or_else(unavailable)?,
+            runtime: self.servers.runtime_handle().ok_or_else(unavailable)?,
             peer: ready.peer.clone(),
             permit,
+            _op_guard: op_guard,
         })
     }
 }
 
-struct Catalog {
+pub(crate) struct Catalog {
     access: Access,
     snapshot: Arc<OnceLock<RunCatalog>>,
 }
 
+impl Catalog {
+    pub(crate) fn new(access: Access) -> Self {
+        Self {
+            access,
+            snapshot: Arc::default(),
+        }
+    }
+}
+
 impl Pack for Catalog {
-    fn prepare(&self, mode: Preparation) -> Option<BoxFuture<'static, Result<Value, Refusal>>> {
+    fn prepare(
+        &self,
+        mode: Preparation,
+        resources: &str,
+    ) -> Option<BoxFuture<'static, Result<Value, Refusal>>> {
         let access = self.access.clone();
         let target = Arc::clone(&self.snapshot);
+        let owned_resources = resources.to_owned();
         Some(Box::pin(async move {
             let snapshot = match mode {
                 Preparation::Restore { tools, metadata } => access.restore(tools, &metadata)?,
                 other => {
                     access
-                        .snapshot(matches!(other, Preparation::Required))
+                        .snapshot(matches!(other, Preparation::Required), &owned_resources)
                         .await?
                 }
             };
@@ -343,12 +445,24 @@ impl Pack for Catalog {
 
     fn render(
         &self,
-        _: &RenderContext<'_>,
+        cx: &RenderContext<'_>,
         mut offered: Vec<ToolInfo>,
     ) -> Result<Vec<ToolInfo>, Refusal> {
-        // Only remote tool routes are eligible, even in whole-Pack offers.
         let snapshot = self.snapshot.get().ok_or_else(invalid)?;
-        offered.retain(|tool| snapshot.routes.contains_key(&tool.name));
+        let config = Config::parse(cx.resources())?;
+        let allowed = if config.present {
+            Some(config.effective_allowed()?)
+        } else {
+            None
+        };
+        offered.retain(|tool| {
+            let Some(route) = snapshot.routes.get(&tool.name) else {
+                return false;
+            };
+            allowed
+                .as_ref()
+                .is_none_or(|list| list.contains(&route.namespace))
+        });
         Ok(offered)
     }
 
@@ -366,11 +480,13 @@ impl Pack for Catalog {
                     call.caller(),
                     call.tool(),
                     call.arguments(),
+                    call.resources(),
                 )
                 .await
                 .map(ToolOutput::untrusted);
             }
             let route = snapshot.routes.get(call.tool()).ok_or_else(unavailable)?;
+            let conn_key = route.conn_key.as_ref().ok_or_else(unavailable)?;
             let args = serde_json::from_str(call.arguments()).map_err(|_| {
                 ToolError::new(
                     ToolErrorKind::InvalidArguments,
@@ -379,12 +495,22 @@ impl Pack for Catalog {
             })?;
             let dispatch = self
                 .access
-                .dispatch(&route.namespace, &route.identity, |ready| {
-                    ready
-                        .catalog
-                        .get(&route.name)
-                        .is_some_and(|info| info.input_schema == route.tool.input_schema)
-                })
+                .dispatch(
+                    DispatchTarget {
+                        namespace: &route.namespace,
+                        identity: &route.identity,
+                        conn_key,
+                        expected_gen: route.conn_gen,
+                        expected_epochs: (route.host_epoch, route.run_epoch),
+                    },
+                    call.resources(),
+                    |ready| {
+                        ready
+                            .catalog
+                            .get(&route.name)
+                            .is_some_and(|info| info.input_schema == route.tool.input_schema)
+                    },
+                )
                 .await?;
             dispatch
                 .call(route.name.clone(), args, Format::Text)

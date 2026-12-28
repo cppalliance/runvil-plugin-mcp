@@ -1,6 +1,7 @@
 //! Per-connection session signals, SSE retry policy, client handler, and
 //! modern tool-list subscription loop.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -14,22 +15,24 @@ use rmcp::{ClientHandler, ServiceError};
 use tokio::sync::Notify;
 
 use super::retry_delay;
+use crate::cache::{ConnKey, Pool};
 
 /// A separate signal for each connection so late responses cannot retire its replacement.
 #[derive(Debug, Default)]
 pub(super) struct Session {
     expired: AtomicBool,
     legacy_http: AtomicBool,
+    retired: AtomicBool,
     pub(super) reconnect: Notify,
     changes: AtomicUsize,
+    pool_link: std::sync::OnceLock<(Arc<Pool>, ConnKey)>,
 }
 
 // Only the initialization-based protocol can resume SSE via Last-Event-ID.
 // On modern HTTP the listen loop must see EOF and issue a fresh POST.
 impl SseRetryPolicy for Session {
     fn retry(&self, attempts: usize) -> Option<Duration> {
-        self.legacy_http
-            .load(Ordering::Acquire)
+        (!self.retired.load(Ordering::Acquire) && self.legacy_http.load(Ordering::Acquire))
             .then(|| retry_delay(attempts.try_into().unwrap_or(u32::MAX)))
     }
 }
@@ -56,11 +59,25 @@ impl ClientHandler for Session {
 
     async fn on_tool_list_changed(&self, _: NotificationContext<RoleClient>) {
         // Legacy servers send this directly, without a subscription.
+        if self.retired.load(Ordering::Acquire) {
+            return;
+        }
         self.changes.fetch_add(1, Ordering::Release);
+        if let Some((pool, key)) = self.pool_link.get() {
+            pool.mark_catalog_gap(key, false);
+        }
     }
 }
 
 impl Session {
+    pub(super) fn bind_pool(&self, pool: Arc<Pool>, key: ConnKey) {
+        let _ = self.pool_link.set((pool, key));
+    }
+
+    pub(super) fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
+
     pub(super) fn is_expired(&self) -> bool {
         self.expired.load(Ordering::Acquire)
     }
@@ -79,65 +96,124 @@ impl Session {
         self.changes.load(Ordering::Acquire)
     }
 
-    pub(super) async fn listen(&self, peer: &Peer<RoleClient>, deadline: Duration) {
-        let Some(info) = peer.peer_info() else { return };
-        if info.protocol_version.has_initialize()
-            || info
-                .capabilities
-                .tools
-                .as_ref()
-                .and_then(|tools| tools.list_changed)
-                != Some(true)
-        {
+    pub(super) fn supports_list_changed(peer: &Peer<RoleClient>) -> bool {
+        peer.peer_info().is_some_and(|info| {
+            !info.protocol_version.has_initialize()
+                && info
+                    .capabilities
+                    .tools
+                    .as_ref()
+                    .and_then(|tools| tools.list_changed)
+                    == Some(true)
+        })
+    }
+
+    /// Drives the shared `tools/list_changed` subscription stream for one peer.
+    /// Signals `first_ack` after the initial acknowledgment or refusal so
+    /// initial catalog reuse avoids a redundant `tools/list`.
+    pub(super) async fn listen_with_ack(
+        &self,
+        peer: &Peer<RoleClient>,
+        deadline: Duration,
+        mut first_ack: Option<tokio::sync::oneshot::Sender<bool>>,
+    ) {
+        if !Self::supports_list_changed(peer) {
+            if let Some(tx) = first_ack.take() {
+                let _ = tx.send(false);
+            }
             return;
         }
         // This loop belongs to one peer. Losing the stream must never
         // restart that peer or interrupt another operation in progress.
         let mut failures = 0;
+        let mut initial = true;
         loop {
+            if self.retired.load(Ordering::Acquire) {
+                if let Some(tx) = first_ack.take() {
+                    let _ = tx.send(false);
+                }
+                return;
+            }
             let filter = SubscriptionFilter::builder().tools_list_changed().build();
             match tokio::time::timeout(deadline, peer.listen(filter)).await {
                 Ok(Ok(mut stream)) => {
                     if stream.acknowledged().tools_list_changed != Some(true) {
+                        if let Some(tx) = first_ack.take() {
+                            let _ = tx.send(false);
+                        }
                         return;
                     }
-                    // Cover changes between listing and acknowledgment, including
-                    // those missed while the previous subscription was down.
-                    self.invalidate_listing(peer).await;
+                    if let Some(tx) = first_ack.take() {
+                        let _ = tx.send(true);
+                    }
+                    if !initial {
+                        // A reopened subscription may have missed changes while
+                        // down; invalidate so the next demand refreshes once.
+                        self.invalidate_listing(peer, true).await;
+                    }
+                    initial = false;
                     let opened = Instant::now();
                     let retry = loop {
                         match stream.next().await {
                             Ok(Some(ServerNotification::ToolListChangedNotification(_))) => {
-                                self.changes.fetch_add(1, Ordering::Release);
+                                if !self.retired.load(Ordering::Acquire) {
+                                    self.invalidate_listing(peer, false).await;
+                                }
                             }
                             Ok(Some(_)) => {}
                             Ok(None) => {
-                                break !matches!(stream.end(), Some(SubscriptionEnd::Cancelled));
+                                break !self.retired.load(Ordering::Acquire)
+                                    && !matches!(stream.end(), Some(SubscriptionEnd::Cancelled));
                             }
-                            Err(e) => break !subscription_refused(&e),
+                            Err(e) => {
+                                break !self.retired.load(Ordering::Acquire)
+                                    && !subscription_refused(&e);
+                            }
                         }
                     };
-                    self.invalidate_listing(peer).await;
+                    if !self.retired.load(Ordering::Acquire) {
+                        self.invalidate_listing(peer, true).await;
+                    }
                     if !retry {
                         return;
                     }
                     // Repeated short-lived streams back off even when the
                     // server acknowledged every request.
-                    if opened.elapsed() >= Duration::from_mins(1) {
+                    if opened.elapsed() >= Duration::from_secs(60) {
                         failures = 0;
                     }
                 }
-                Ok(Err(e)) if subscription_refused(&e) => return,
-                _ => {}
+                Ok(Err(e)) if subscription_refused(&e) => {
+                    if let Some(tx) = first_ack.take() {
+                        let _ = tx.send(false);
+                    }
+                    return;
+                }
+                _ => {
+                    if let Some(tx) = first_ack.take() {
+                        let _ = tx.send(false);
+                    }
+                }
+            }
+            if self.retired.load(Ordering::Acquire) {
+                return;
             }
             tokio::time::sleep(retry_delay(failures)).await;
             failures = failures.saturating_add(1);
         }
     }
 
-    async fn invalidate_listing(&self, peer: &Peer<RoleClient>) {
+    #[cfg(test)]
+    pub(super) async fn listen(&self, peer: &Peer<RoleClient>, deadline: Duration) {
+        self.listen_with_ack(peer, deadline, None).await;
+    }
+
+    async fn invalidate_listing(&self, peer: &Peer<RoleClient>, gap: bool) {
         peer.clear_response_cache().await;
         self.changes.fetch_add(1, Ordering::Release);
+        if let Some((pool, key)) = self.pool_link.get() {
+            pool.mark_catalog_gap(key, gap);
+        }
     }
 }
 
@@ -240,7 +316,7 @@ pub(super) mod tests {
                 .await;
             };
             tokio::join!(session.listen(service.peer(), STARTUP_DEADLINE), server);
-            assert_eq!(session.generation(), 2);
+            assert_eq!(session.generation(), 1);
             assert!(!service.is_closed());
         })
         .await
@@ -280,7 +356,7 @@ pub(super) mod tests {
                 .await;
             };
             tokio::join!(session.listen(service.peer(), STARTUP_DEADLINE), server);
-            assert_eq!(session.generation(), 2);
+            assert_eq!(session.generation(), 1);
             assert!(!service.is_closed());
         })
         .await

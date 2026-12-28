@@ -15,7 +15,7 @@ export = []
 [dependencies]
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
 jiff = { version = "1", default-features = false, features = ["std"] }
-runvil-plugin-sdk = { git = "https://github.com/cppalliance/runvil-plugin-api", rev = "71ec7c01a1301587c0e1ae07197a781739fe290a", version = "0.14.0" }
+runvil-plugin-sdk = { git = "https://github.com/cppalliance/runvil-plugin-api", rev = "5102769e4b08fb866d04d75b9df5bf2f65e1cc98", version = "0.15.0" }
 rmcp = { version = "=3.17.0", default-features = false, features = ["client", "transport-streamable-http-client-reqwest", "reqwest", "transport-child-process"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "system-proxy"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "process", "sync"] }
@@ -25,6 +25,7 @@ serde_json = "1"
 sha2 = "0.11"
 
 [dev-dependencies]
+runvil-plugin-sdk = { git = "https://github.com/cppalliance/runvil-plugin-api", rev = "5102769e4b08fb866d04d75b9df5bf2f65e1cc98", version = "0.15.0", features = ["test-support"] }
 tempfile = "3"
 
 [lints.rust]

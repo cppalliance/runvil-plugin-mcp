@@ -1,37 +1,186 @@
-//! Application-scoped MCP Plugin lifetime, credential parsing, and Host attachment.
+//! Application-scoped MCP Plugin lifetime, `runvil/mcp` resource parsing,
+//! Host/Run delta ownership, and idle grace reaper.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::marker::PhantomData;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
-use runvil_plugin_sdk::{PackInfo, Plugin, PluginHost, Refusal};
+use runvil_plugin_sdk::{PackInfo, Plugin, PluginHost, PluginRun, Refusal};
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Deserializer, Map, Number, Value};
-use tokio::runtime::Builder;
-use tokio::sync::{Notify, oneshot, watch};
+use tokio::runtime::{Builder, Handle};
+use tokio::sync::{Notify, oneshot};
 
+use crate::cache::{Clock, ConnKey, OwnerId, Pool, RealClock};
 use crate::catalog::{self, Access};
-use crate::entry;
+use crate::entry::{self, Destination};
 use crate::policy::Policy;
-use crate::server::{self, Server, Servers, State};
+use crate::server::Servers;
+
+/// Resource key read from `RvCall::resources`.
+pub(crate) const MCP_RESOURCE: &str = "runvil/mcp";
+
+struct RuntimeOwner {
+    handle: Handle,
+    stop: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
+    reaper_stop: Arc<Notify>,
+}
+
+impl RuntimeOwner {
+    fn start(pool: Arc<Pool>) -> Result<Self, Refusal> {
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|_| Refusal::new("cannot start MCP runtime"))?;
+        let handle = runtime.handle().clone();
+        let (stop, wait) = oneshot::channel();
+        let reaper_stop = Arc::new(Notify::new());
+        let reaper_exit = Arc::clone(&reaper_stop);
+        let thread = std::thread::Builder::new()
+            .name("runvil-mcp".into())
+            .spawn(move || {
+                runtime.block_on(async move {
+                    let reaper = tokio::spawn(reaper_loop(pool, reaper_exit));
+                    let _ = wait.await;
+                    reaper.abort();
+                    // Let cancelled transports reap any local children before stopping I/O.
+                    tokio::task::yield_now().await;
+                });
+            })
+            .map_err(|_| Refusal::new("cannot start MCP runtime thread"))?;
+        Ok(Self {
+            handle,
+            stop: Some((stop, thread)),
+            reaper_stop,
+        })
+    }
+}
+
+impl Drop for RuntimeOwner {
+    fn drop(&mut self) {
+        self.reaper_stop.notify_one();
+        if let Some((stop, thread)) = self.stop.take() {
+            let _ = stop.send(());
+            let _ = thread.join();
+        }
+    }
+}
+
+async fn reaper_loop(pool: Arc<Pool>, stop: Arc<Notify>) {
+    let wake = Arc::clone(pool.reaper_wake());
+    loop {
+        let (next, aborts) = pool.reap_due();
+        for abort in aborts {
+            abort.abort();
+        }
+        match next {
+            Some(deadline) => {
+                let now = pool.clock().now();
+                let wait = deadline.saturating_sub(now);
+                tokio::select! {
+                    () = tokio::time::sleep(wait.max(Duration::from_millis(1))) => {}
+                    () = wake.notified() => {}
+                    () = stop.notified() => return,
+                }
+            }
+            None => {
+                tokio::select! {
+                    () = wake.notified() => {}
+                    () = stop.notified() => return,
+                }
+            }
+        }
+    }
+}
+
+/// Shared runtime slot owned by `Mcp` and released cleanly on unload.
+struct RuntimeSlot {
+    pool: Arc<Pool>,
+    runtime: OnceLock<RuntimeOwner>,
+    init: Mutex<()>,
+}
+
+impl RuntimeSlot {
+    fn new(pool: Arc<Pool>) -> Self {
+        Self {
+            pool,
+            runtime: OnceLock::new(),
+            init: Mutex::new(()),
+        }
+    }
+
+    #[cfg(test)]
+    fn has_thread(&self) -> bool {
+        self.runtime.get().is_some()
+    }
+
+    fn ensure(&self) -> Result<Handle, Refusal> {
+        if let Some(rt) = self.runtime.get() {
+            return Ok(rt.handle.clone());
+        }
+        let _guard = self.init.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(rt) = self.runtime.get() {
+            return Ok(rt.handle.clone());
+        }
+        let rt = RuntimeOwner::start(Arc::clone(&self.pool))?;
+        let handle = rt.handle.clone();
+        let _ = self.runtime.set(rt);
+        Ok(handle)
+    }
+}
 
 /// Loaded MCP Plugin for one application.
 ///
-/// Without configuration, live preparation produces an empty catalog.
-/// Credential-free restoration can still expose recorded tools permitted by
-/// the Host.
+/// Without startup configuration, live preparation starts empty and pins zero
+/// catalog slots permanently. Hosts can supply server definitions later
+/// through `HostResources` under `runvil/mcp`.
 pub struct Mcp {
+    pub(crate) pool: Arc<Pool>,
     pub(crate) servers: Arc<Servers>,
-    thread: Option<(oneshot::Sender<()>, JoinHandle<()>)>,
+    runtime: Arc<RuntimeSlot>,
 }
 
 impl Mcp {
     #[cfg(test)]
     pub(crate) fn has_thread(&self) -> bool {
-        self.thread.is_some()
+        self.runtime.has_thread()
+    }
+
+    pub(crate) fn load_with_clock(resources: &str, clock: Arc<dyn Clock>) -> Result<Self, Refusal> {
+        let config = Config::parse(resources)?;
+        let pinned: BTreeSet<String> = config.configured_names().collect();
+        let pool = Arc::new(Pool::new(clock, pinned));
+        let runtime = Arc::new(RuntimeSlot::new(Arc::clone(&pool)));
+        let has_servers = !config.file_servers.is_empty() || !config.resolved_servers.is_empty();
+        let handle = if has_servers {
+            Some(runtime.ensure()?)
+        } else {
+            None
+        };
+        let parsed = config.resolve_entries()?;
+        let servers = Arc::new(Servers::new(Arc::clone(&pool), handle, config.receipt_dir));
+        if !config.deferred {
+            for (_, res) in parsed {
+                if let Ok((key, dest, policy)) = res {
+                    // Warm with zero owners so idle grace starts immediately.
+                    servers.ensure_server(key, dest, policy, true);
+                }
+            }
+        }
+        Ok(Self {
+            pool,
+            servers,
+            runtime,
+        })
+    }
+
+    fn ensure_runtime(&self) -> Result<Handle, Refusal> {
+        self.runtime.ensure()
     }
 }
 
@@ -39,11 +188,93 @@ impl Drop for Mcp {
     fn drop(&mut self) {
         // Stop every connection task and join the runtime thread before unload
         // because a dynamic library may be unmapped right after drop returns.
-        if let Some((stop, thread)) = self.thread.take() {
-            self.servers.abort_all();
-            let _ = stop.send(());
-            let _ = thread.join();
+        self.servers.abort_all();
+    }
+}
+
+/// Shared Host-level handle keeping this Host's interest counts registered.
+pub(crate) struct HostState {
+    pub(crate) owner_id: OwnerId,
+    pub(crate) pool: Arc<Pool>,
+    pub(crate) servers: Arc<Servers>,
+    pub(crate) runtime_init: Arc<dyn Fn() -> Result<Handle, Refusal> + Send + Sync>,
+    pub(crate) task_scope: Option<String>,
+    pub(crate) allowed: BTreeSet<String>,
+    pub(crate) inherit_offline: bool,
+}
+
+impl Drop for HostState {
+    fn drop(&mut self) {
+        self.pool.release_owner(self.owner_id);
+    }
+}
+
+struct HostHandle(Arc<HostState>);
+
+impl PluginHost for HostHandle {
+    fn begin_run(&self, resources: &str) -> Result<Box<dyn PluginRun>, Refusal> {
+        let config = Config::parse(resources)?;
+        let owner_id = self.0.pool.register_owner(Some(self.0.owner_id));
+        let run_state = Arc::new(RunState {
+            owner_id,
+            host: Arc::clone(&self.0),
+            seq: std::sync::atomic::AtomicU64::new(1),
+        });
+        // Apply initial run interest delta only when this run supplies entries.
+        if config.present {
+            let parsed = config.resolve_entries()?;
+            let mut desired = BTreeMap::new();
+            let mut to_start = Vec::new();
+            for (ns, res) in parsed {
+                if let Ok((key, dest, policy)) = res {
+                    desired.insert(ns, key.clone());
+                    to_start.push((key, dest, policy));
+                }
+            }
+            if !to_start.is_empty() {
+                let handle = (self.0.runtime_init)()?;
+                self.0.servers.set_runtime(handle);
+            }
+            self.0.pool.update_owner(owner_id, 1, desired);
+            if !config.deferred {
+                for (key, dest, policy) in to_start {
+                    self.0.servers.ensure_server(key, dest, policy, true);
+                }
+            }
         }
+        Ok(Box::new(RunHandle(run_state)))
+    }
+}
+
+pub(crate) struct RunState {
+    pub(crate) owner_id: OwnerId,
+    pub(crate) host: Arc<HostState>,
+    pub(crate) seq: std::sync::atomic::AtomicU64,
+}
+
+impl Drop for RunState {
+    fn drop(&mut self) {
+        self.host.pool.release_owner(self.owner_id);
+    }
+}
+
+struct RunHandle(Arc<RunState>);
+
+impl PluginRun for RunHandle {
+    fn new_pack(
+        &self,
+        _: &str,
+        _resources: &str,
+    ) -> Result<Box<dyn runvil_plugin_sdk::Pack>, Refusal> {
+        let access = Access {
+            run: Arc::clone(&self.0),
+            pool: Arc::clone(&self.0.host.pool),
+            servers: Arc::clone(&self.0.host.servers),
+            task_scope: self.0.host.task_scope.clone(),
+            allowed: self.0.host.allowed.clone(),
+            inherit_offline: self.0.host.inherit_offline,
+        };
+        Ok(Box::new(catalog::Catalog::new(access)))
     }
 }
 
@@ -56,26 +287,114 @@ impl Plugin for Mcp {
         )
         .help(include_str!("../../../docs/plugin-mcp.md"))];
 
-    fn load() -> Result<Self, Refusal> {
-        Self::load_with("{}")
+    fn load(resources: &str) -> Result<Self, Refusal> {
+        Self::load_with_clock(resources, Arc::new(RealClock::new()))
     }
 
-    fn load_with(credentials: &str) -> Result<Self, Refusal> {
-        let Credentials {
-            deferred,
-            receipt_dir,
-            file_servers: entries,
-            resolved_servers: resolved_entries,
-        } = Credentials::parse(credentials)?;
-        if entries.len().saturating_add(resolved_entries.len()) > catalog::MAX_SERVERS {
-            return Err(Refusal::new("too many MCP servers"));
+    fn attach_host(&self, resources: &str) -> Result<Option<Box<dyn PluginHost>>, Refusal> {
+        let config = Config::parse(resources)?;
+        let parsed = config.resolve_entries()?;
+        let allowed = config.effective_allowed()?;
+        let owner_id = self.pool.register_owner(None);
+        let mut desired = BTreeMap::new();
+        let mut to_start = Vec::new();
+        for (ns, res) in parsed {
+            if let Ok((key, dest, policy)) = res {
+                desired.insert(ns, key.clone());
+                to_start.push((key, dest, policy));
+            }
         }
-        if entries.is_empty() && resolved_entries.is_empty() {
-            // Offline replay needs the recorded catalog, not an I/O runtime.
-            return Ok(Self {
-                servers: Arc::default(),
-                thread: None,
-            });
+        if !to_start.is_empty() {
+            let handle = self.ensure_runtime()?;
+            self.servers.set_runtime(handle);
+        }
+        let slot = Arc::clone(&self.runtime);
+        let init_fn: Arc<dyn Fn() -> Result<Handle, Refusal> + Send + Sync> =
+            Arc::new(move || slot.ensure());
+        let inherit_offline = config.allowed.is_none() && desired.is_empty();
+        self.pool.update_owner(owner_id, 1, desired);
+        if !config.deferred {
+            for (key, dest, policy) in to_start {
+                self.servers.ensure_server(key, dest, policy, true);
+            }
+        }
+        Ok(Some(Box::new(HostHandle(Arc::new(HostState {
+            owner_id,
+            pool: Arc::clone(&self.pool),
+            servers: Arc::clone(&self.servers),
+            runtime_init: init_fn,
+            task_scope: config.task_scope,
+            allowed,
+            inherit_offline,
+        })))))
+    }
+}
+
+/// Parsed `runvil/mcp` resource object.
+#[derive(Default)]
+pub(crate) struct Config {
+    pub(crate) present: bool,
+    pub(crate) deferred: bool,
+    pub(crate) receipt_dir: Option<PathBuf>,
+    pub(crate) task_scope: Option<String>,
+    pub(crate) file_servers: Map<String, Value>,
+    pub(crate) resolved_servers: Map<String, Value>,
+    pub(crate) allowed: Option<BTreeSet<String>>,
+}
+
+pub(crate) type ResolvedEntries =
+    BTreeMap<String, Result<(ConnKey, Destination, Policy), &'static str>>;
+
+impl Config {
+    pub(crate) fn parse(raw: &str) -> Result<Self, Refusal> {
+        let mut reason = None;
+        let mut deserializer = Deserializer::from_str(raw);
+        let parsed = RootSeed { err: &mut reason }.deserialize(&mut deserializer);
+        if parsed.is_ok()
+            && deserializer.end().is_ok()
+            && let Ok(config) = parsed
+        {
+            return Ok(config);
+        }
+        Err(Refusal::new(
+            reason.unwrap_or("invalid runvil/mcp configuration"),
+        ))
+    }
+
+    pub(crate) fn configured_names(&self) -> impl Iterator<Item = String> + '_ {
+        self.file_servers
+            .keys()
+            .chain(self.resolved_servers.keys())
+            .cloned()
+    }
+
+    pub(crate) fn effective_allowed(&self) -> Result<BTreeSet<String>, Refusal> {
+        let configured: BTreeSet<String> = self.configured_names().collect();
+        match &self.allowed {
+            None => Ok(configured),
+            Some(list) => {
+                for name in list {
+                    if !catalog::valid_namespace(name)
+                        || (!configured.is_empty() && !configured.contains(name))
+                    {
+                        return Err(Refusal::new("unknown MCP server"));
+                    }
+                }
+                Ok(list.clone())
+            }
+        }
+    }
+
+    /// Parses every server entry into `(ConnKey, Destination, Policy)` or a
+    /// secret-free per-server refusal message.
+    pub(crate) fn resolve_entries(&self) -> Result<ResolvedEntries, Refusal> {
+        if self
+            .file_servers
+            .len()
+            .saturating_add(self.resolved_servers.len())
+            > catalog::MAX_SERVERS
+        {
+            return Err(Refusal::new("too many MCP servers"));
         }
         let vars = entry::Vars {
             env: &|k| std::env::var(k).ok(),
@@ -84,175 +403,111 @@ impl Plugin for Mcp {
         let mut destinations = BTreeSet::new();
         let mut parsed = BTreeMap::new();
         for (source, configs) in [
-            (entry::Source::File(&vars), entries),
-            (entry::Source::Resolved, resolved_entries),
+            (entry::Source::File(&vars), &self.file_servers),
+            (entry::Source::Resolved, &self.resolved_servers),
         ] {
             for (name, config) in configs {
-                if !catalog::valid_namespace(&name) {
+                if !catalog::valid_namespace(name) {
                     return Err(Refusal::new("invalid MCP namespace"));
                 }
-                if parsed.contains_key(&name) {
+                if parsed.contains_key(name) {
                     return Err(Refusal::new("duplicate MCP namespace"));
                 }
-                let result = entry::parse(&config, source)
-                    .and_then(|dest| Ok((dest.identity(), dest, Policy::parse(&config)?)));
-                if let Ok((identity, _, _)) = &result
-                    && !destinations.insert(identity.clone())
-                {
-                    return Err(Refusal::new("configure each MCP destination only once"));
-                }
-                parsed.insert(name, result);
+                let result = entry::parse(config, source).and_then(|dest| {
+                    let policy = Policy::parse(config)?;
+                    let fp = dest.config_fingerprint(&policy);
+                    let id = dest.identity();
+                    Ok((
+                        id,
+                        ConnKey {
+                            namespace: name.clone(),
+                            fingerprint: fp,
+                        },
+                        dest,
+                        policy,
+                    ))
+                });
+                let stored = match result {
+                    Ok((identity, key, dest, policy)) => {
+                        if !destinations.insert(identity) {
+                            return Err(Refusal::new("configure each MCP destination only once"));
+                        }
+                        Ok((key, dest, policy))
+                    }
+                    Err(msg) => Err(msg),
+                };
+                parsed.insert(name.clone(), stored);
             }
         }
-        let runtime = Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .map_err(|_| Refusal::new("cannot start MCP runtime"))?;
-        let handle = runtime.handle().clone();
-        let (stop, wait) = oneshot::channel();
-        let thread = std::thread::Builder::new()
-            .name("runvil-mcp".into())
-            .spawn(move || {
-                runtime.block_on(async {
-                    let _ = wait.await;
-                    // Let cancelled transports reap any local children before stopping I/O.
-                    tokio::task::yield_now().await;
-                });
-            })
-            .map_err(|_| Refusal::new("cannot start MCP runtime thread"))?;
-        let mut connections = BTreeMap::new();
-        let mut task_bindings = BTreeMap::new();
-        for (name, result) in parsed {
-            let (tx, state) = watch::channel(State::Starting);
-            let start = Arc::new(Notify::new());
-            let (identity, policy, connection) = match result {
-                Ok((identity, dest, policy)) => {
-                    if receipt_dir.is_some() {
-                        task_bindings.insert(name.clone(), dest.task_binding());
-                    }
-                    let gate = Arc::clone(&start);
-                    let namespace = name.clone();
-                    let startup = policy.startup;
-                    let connection = handle.spawn(async move {
-                        gate.notified().await;
-                        server::run(namespace, dest, startup, tx).await;
-                    });
-                    (identity, policy, Some(connection))
-                }
-                Err(reason) => {
-                    tx.send_replace(State::Failed(reason.into()));
-                    (String::new(), Policy::default(), None)
-                }
-            };
-            connections.insert(
-                name,
-                Server {
-                    start,
-                    identity,
-                    policy,
-                    state,
-                    connection,
-                },
-            );
-        }
-        Ok(Self {
-            servers: Arc::new(Servers {
-                connections,
-                runtime: Some(handle),
-                deferred,
-                receipt_dir,
-                task_bindings,
-            }),
-            thread: Some((stop, thread)),
-        })
-    }
-
-    fn attach_host(&self) -> Result<Option<Box<dyn PluginHost>>, Refusal> {
-        self.attach_with("{}")
-    }
-
-    fn attach_with(&self, settings: &str) -> Result<Option<Box<dyn PluginHost>>, Refusal> {
-        let value: Value =
-            serde_json::from_str(settings).map_err(|_| Refusal::new("invalid MCP settings"))?;
-        let settings = value
-            .as_object()
-            .ok_or_else(|| Refusal::new("MCP settings require an object"))?;
-        let allowed: BTreeSet<String> = match settings.get("servers") {
-            Some(names) => serde_json::from_value(names.clone())
-                .map_err(|_| Refusal::new("expected a server list"))?,
-            None => self.servers.connections.keys().cloned().collect(),
-        };
-        if !self.servers.connections.is_empty()
-            && allowed
-                .iter()
-                .any(|k| !self.servers.connections.contains_key(k))
-        {
-            return Err(Refusal::new("unknown MCP server"));
-        }
-        Ok(Some(Box::new(Access {
-            servers: Arc::clone(&self.servers),
-            allowed,
-            task_scope: settings
-                .get("taskScope")
-                .map(|value| {
-                    value
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .ok_or_else(|| Refusal::new("invalid MCP task scope"))
-                })
-                .transpose()?,
-            inherit_offline: settings.get("servers").is_none()
-                && self.servers.connections.is_empty(),
-        })))
+        Ok(parsed)
     }
 }
 
-struct Credentials {
-    deferred: bool,
-    receipt_dir: Option<PathBuf>,
-    file_servers: Map<String, Value>,
-    resolved_servers: Map<String, Value>,
-}
-
-impl Credentials {
-    fn parse(raw: &str) -> Result<Self, Refusal> {
-        let mut reason = None;
-        let mut deserializer = Deserializer::from_str(raw);
-        let parsed = CredentialsSeed { err: &mut reason }.deserialize(&mut deserializer);
-        if parsed.is_ok()
-            && deserializer.end().is_ok()
-            && let Ok(credentials) = parsed
-        {
-            return Ok(credentials);
-        }
-        Err(Refusal::new(
-            reason.unwrap_or("invalid application configuration"),
-        ))
-    }
-}
-
-struct CredentialsSeed<'a> {
+struct RootSeed<'a> {
     err: &'a mut Option<&'static str>,
 }
 
-impl<'de> DeserializeSeed<'de> for CredentialsSeed<'_> {
-    type Value = Credentials;
+impl<'de> DeserializeSeed<'de> for RootSeed<'_> {
+    type Value = Config;
 
     fn deserialize<D: serde::Deserializer<'de>>(
         self,
         deserializer: D,
     ) -> Result<Self::Value, D::Error> {
-        deserializer.deserialize_map(CredentialsVisitor { err: self.err })
+        deserializer.deserialize_map(RootVisitor { err: self.err })
     }
 }
 
-struct CredentialsVisitor<'a> {
+struct RootVisitor<'a> {
     err: &'a mut Option<&'static str>,
 }
 
-impl CredentialsVisitor<'_> {
+impl<'de> Visitor<'de> for RootVisitor<'_> {
+    type Value = Config;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Host resources object")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        let mut config = None;
+        while let Some(key) = map.next_key::<String>()? {
+            if key == MCP_RESOURCE {
+                if config.is_some() {
+                    *self.err = Some("duplicate runvil/mcp entry");
+                    return Err(serde::de::Error::custom("duplicate runvil/mcp entry"));
+                }
+                let mut parsed = map.next_value_seed(McpSeed { err: self.err })?;
+                parsed.present = true;
+                config = Some(parsed);
+            } else {
+                let _ = map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(config.unwrap_or_default())
+    }
+}
+
+struct McpSeed<'a> {
+    err: &'a mut Option<&'static str>,
+}
+
+impl<'de> DeserializeSeed<'de> for McpSeed<'_> {
+    type Value = Config;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(McpVisitor { err: self.err })
+    }
+}
+
+struct McpVisitor<'a> {
+    err: &'a mut Option<&'static str>,
+}
+
+impl McpVisitor<'_> {
     fn fail<E: serde::de::Error>(&mut self, message: &'static str) -> E {
         *self.err = Some(message);
         E::custom(message)
@@ -278,67 +533,91 @@ impl CredentialsVisitor<'_> {
     }
 }
 
-impl<'de> Visitor<'de> for CredentialsVisitor<'_> {
-    type Value = Credentials;
+impl<'de> Visitor<'de> for McpVisitor<'_> {
+    type Value = Config;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("application configuration object")
+        f.write_str("runvil/mcp object")
     }
 
     fn visit_map<M: MapAccess<'de>>(mut self, mut map: M) -> Result<Self::Value, M::Error> {
         let mut deferred = None;
         let mut receipt_dir = None;
+        let mut task_scope = None;
         let mut file_servers = None;
         let mut resolved_servers = None;
+        let mut allowed = None;
         while let Some(key) = map.next_key::<String>()? {
             match key.as_str() {
-                "mcpTaskDirectory" => {
+                "taskDirectory" => {
                     if receipt_dir.is_some() {
-                        return Err(self.fail("duplicate mcpTaskDirectory setting"));
+                        return Err(self.fail("duplicate taskDirectory setting"));
                     }
                     let path = PathBuf::from(map.next_value::<String>()?);
                     if !path.is_absolute() {
-                        return Err(self.fail("mcpTaskDirectory requires an absolute path"));
+                        return Err(self.fail("taskDirectory requires an absolute path"));
                     }
                     receipt_dir = Some(path);
                 }
-                "mcpDeferred" => {
+                "taskScope" => {
+                    if task_scope.is_some() {
+                        return Err(self.fail("duplicate taskScope setting"));
+                    }
+                    let text = map.next_value::<String>()?;
+                    if text.is_empty() {
+                        return Err(self.fail("invalid MCP task scope"));
+                    }
+                    task_scope = Some(text);
+                }
+                "deferred" => {
                     if deferred.is_some() {
-                        return Err(self.fail("duplicate mcpDeferred setting"));
+                        return Err(self.fail("duplicate deferred setting"));
                     }
                     let value = map.next_value::<bool>().map_err(|_| {
-                        *self.err = Some("mcpDeferred must be a boolean");
-                        serde::de::Error::custom("mcpDeferred must be a boolean")
+                        *self.err = Some("deferred must be a boolean");
+                        serde::de::Error::custom("deferred must be a boolean")
                     })?;
                     deferred = Some(value);
                 }
-                "mcpServers" => {
+                "servers" => {
                     self.take_server_map(
                         &mut map,
                         &mut file_servers,
-                        "duplicate mcpServers object",
-                        "mcpServers requires an object",
+                        "duplicate servers object",
+                        "servers requires an object",
                     )?;
                 }
-                "mcpResolvedServers" => {
+                "resolvedServers" => {
                     self.take_server_map(
                         &mut map,
                         &mut resolved_servers,
-                        "duplicate mcpResolvedServers object",
-                        "mcpResolvedServers requires an object",
+                        "duplicate resolvedServers object",
+                        "resolvedServers requires an object",
                     )?;
                 }
+                "allowed" => {
+                    if allowed.is_some() {
+                        return Err(self.fail("duplicate allowed list"));
+                    }
+                    let names: Vec<String> = map.next_value().map_err(|_| {
+                        *self.err = Some("expected an allowed server list");
+                        serde::de::Error::custom("expected an allowed server list")
+                    })?;
+                    allowed = Some(names.into_iter().collect());
+                }
                 _ => {
-                    // Ignore unrelated application credentials owned by other Plugins.
-                    let _ = map.next_value::<IgnoredAny>()?;
+                    return Err(self.fail("unknown runvil/mcp field"));
                 }
             }
         }
-        Ok(Credentials {
+        Ok(Config {
+            present: true,
             deferred: deferred.unwrap_or(false),
             receipt_dir,
+            task_scope,
             file_servers: file_servers.unwrap_or_default(),
             resolved_servers: resolved_servers.unwrap_or_default(),
+            allowed,
         })
     }
 }
