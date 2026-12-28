@@ -35,5 +35,5 @@ index 7898bba..bbb42eb 100644
 -web-plugin = { package = "plugin-web", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-web", rev = "0dfd0aed2082092332e75e7bdb00d9b8ed0c1055", default-features = false }
 +urls-plugin = { package = "plugin-urls", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-urls", rev = "878f2c5f742fd8c7bf11dbc3926d977e0d767964", default-features = false }
 +web-plugin = { package = "plugin-web", version = "0.1.0", git = "https://github.com/cppalliance/runvil-plugin-web", rev = "2f382a9b3c6d66caf6d03d8379566bffc6aa30f7", default-features = false }
-
+ 
  [workspace.lints.rust]
