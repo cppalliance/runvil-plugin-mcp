@@ -7,16 +7,17 @@ use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
+use rmcp::model::JsonObject;
 use runvil_plugin_sdk::{
-    BoxFuture, LuaError, LuaPrelude, LuaValue, Pack, Preparation, Refusal, RenderContext, ToolCall,
-    ToolError, ToolErrorKind, ToolInfo, ToolOutput, sys,
+    BoxFuture, LuaError, LuaPrelude, LuaValue, Pack, PermissionRequest, Preparation, Refusal,
+    RenderContext, ToolCall, ToolError, ToolErrorKind, ToolInfo, ToolOutput, sys,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::cache::{ConnKey, Pool};
 use crate::plugin::{Config, RunState};
-use crate::profile::Profile;
+use crate::profile::{self, Profile};
 use crate::server::{Dispatch, Format, Ready, Server, Servers, State};
 use crate::{prelude, script};
 
@@ -190,12 +191,19 @@ pub(crate) fn unavailable() -> ToolError {
 }
 
 /// Frozen route binding checked before dispatch.
+#[derive(Clone, Copy)]
 pub(crate) struct DispatchTarget<'a> {
     pub(crate) namespace: &'a str,
     pub(crate) identity: &'a str,
     pub(crate) conn_key: &'a ConnKey,
     pub(crate) expected_gen: u64,
     pub(crate) expected_epochs: (u64, u64),
+}
+
+pub(crate) enum ToolOperation<'a> {
+    Call(&'a JsonObject),
+    SubmitTask(&'a JsonObject),
+    ResumeTask,
 }
 
 impl Access {
@@ -323,12 +331,56 @@ impl Access {
         Ok(catalog)
     }
 
-    pub(crate) async fn dispatch(
+    pub(crate) async fn tool_dispatch(
+        &self,
+        route: &Route,
+        call: ToolCall<'_>,
+        operation: ToolOperation<'_>,
+    ) -> Result<Dispatch, ToolError> {
+        let target = DispatchTarget {
+            namespace: &route.namespace,
+            identity: &route.identity,
+            conn_key: route.conn_key.as_ref().ok_or_else(unavailable)?,
+            expected_gen: route.conn_gen,
+            expected_epochs: (route.host_epoch, route.run_epoch),
+        };
+        let matches = |ready: &Ready| {
+            (matches!(operation, ToolOperation::Call(_))
+                || ready
+                    .peer
+                    .peer_info()
+                    .is_some_and(|info| profile::supports_tasks(&info)))
+                && ready
+                    .catalog
+                    .get(&route.name)
+                    .is_some_and(|info| info.input_schema == route.tool.input_schema)
+        };
+        if let ToolOperation::Call(arguments) | ToolOperation::SubmitTask(arguments) = operation {
+            // Do not hold a queue slot or a watch borrow during human review.
+            let server = self.authorize(target, call.resources())?;
+            match &*server.state.borrow() {
+                State::Failed(_) => return Err(unavailable()),
+                State::Ready(ready) if !matches(ready) => {
+                    self.pool.mark_catalog_gap(target.conn_key, false);
+                    return Err(unavailable());
+                }
+                _ => {}
+            }
+            call.request_permission(|| {
+                PermissionRequest::new("mcp.call", &route.namespace)
+                    .detail("Tool", &route.name)
+                    .detail("Arguments", Value::Object(arguments.clone()).to_string())
+            })
+            .await?;
+        }
+        self.dispatch(target, call.resources(), matches).await
+    }
+
+    fn authorize(
         &self,
         target: DispatchTarget<'_>,
         call_resources: &str,
-        check: impl FnOnce(&Ready) -> bool,
-    ) -> Result<Dispatch, ToolError> {
+    ) -> Result<Arc<Server>, ToolError> {
         let DispatchTarget {
             namespace,
             identity,
@@ -352,17 +404,28 @@ impl Access {
         if (host_epoch, run_epoch) != expected_epochs {
             return Err(unavailable());
         }
+        let server = self.servers.get(conn_key).ok_or_else(unavailable)?;
+        if server.identity != identity || server.generation != expected_gen {
+            return Err(unavailable());
+        }
+        Ok(server)
+    }
+
+    pub(crate) async fn dispatch(
+        &self,
+        target: DispatchTarget<'_>,
+        call_resources: &str,
+        check: impl FnOnce(&Ready) -> bool,
+    ) -> Result<Dispatch, ToolError> {
+        let server = self.authorize(target, call_resources)?;
+        let conn_key = target.conn_key;
         let op_gen = self.pool.begin_op(conn_key).ok_or_else(unavailable)?;
         let op_guard = OpGuard {
             pool: Arc::clone(&self.pool),
             key: conn_key.clone(),
             generation: op_gen,
         };
-        if op_gen != expected_gen {
-            return Err(unavailable());
-        }
-        let server = self.servers.get(conn_key).ok_or_else(unavailable)?;
-        if server.identity != identity || server.generation != expected_gen {
+        if op_gen != target.expected_gen {
             return Err(unavailable());
         }
         // Queue before borrowing the peer. It may be replaced while waiting.
@@ -378,6 +441,11 @@ impl Access {
         let State::Ready(ready) = &*state else {
             return Err(unavailable());
         };
+        if self.pool.epochs(self.run.owner_id, target.namespace) != target.expected_epochs
+            || self.pool.live_generation(conn_key) != Some(target.expected_gen)
+        {
+            return Err(unavailable());
+        }
         if !check(ready) {
             // Mark the listing invalid so the next explicit selection refreshes.
             self.pool.mark_catalog_gap(conn_key, false);
@@ -474,19 +542,11 @@ impl Pack for Catalog {
         Box::pin(async move {
             let snapshot = self.snapshot.get().ok_or_else(unavailable)?;
             if script::is_helper(call.tool()) {
-                return script::call(
-                    &self.access,
-                    snapshot,
-                    call.caller(),
-                    call.tool(),
-                    call.arguments(),
-                    call.resources(),
-                )
-                .await
-                .map(ToolOutput::untrusted);
+                return script::call(&self.access, snapshot, call)
+                    .await
+                    .map(ToolOutput::untrusted);
             }
             let route = snapshot.routes.get(call.tool()).ok_or_else(unavailable)?;
-            let conn_key = route.conn_key.as_ref().ok_or_else(unavailable)?;
             let args = serde_json::from_str(call.arguments()).map_err(|_| {
                 ToolError::new(
                     ToolErrorKind::InvalidArguments,
@@ -495,22 +555,7 @@ impl Pack for Catalog {
             })?;
             let dispatch = self
                 .access
-                .dispatch(
-                    DispatchTarget {
-                        namespace: &route.namespace,
-                        identity: &route.identity,
-                        conn_key,
-                        expected_gen: route.conn_gen,
-                        expected_epochs: (route.host_epoch, route.run_epoch),
-                    },
-                    call.resources(),
-                    |ready| {
-                        ready
-                            .catalog
-                            .get(&route.name)
-                            .is_some_and(|info| info.input_schema == route.tool.input_schema)
-                    },
-                )
+                .tool_dispatch(route, call, ToolOperation::Call(&args))
                 .await?;
             dispatch
                 .call(route.name.clone(), args, Format::Text)

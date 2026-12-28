@@ -44,18 +44,20 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: cppalliance/runvil-agent
-          ref: 22f20641b8c02ad14a0da9b74235907bf342e926
+          ref: 8ed9315a01bd57d7a5ca73f572d92d883a0b6ed3
           path: runvil-agent
           persist-credentials: false
       - name: Check out the historical MCP plugin for upgrade replay
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: cppalliance/runvil-plugin-mcp
-          ref: 870871e2facca974ee1949ebd45f7a7fd61b3d4c
+          ref: 2d8d34e9025b39b2fec523e061d2c3a6282705ad
           path: mcp-baseline
           persist-credentials: false
-      - name: Adapt historical MCP checkout to ABI 0.15 resource inputs
-        run: git -C ../mcp-baseline apply ../runvil-plugin-mcp/.github/ci-0.15-baseline-mcp.patch
+      - name: Pin the disposable Agent and historical MCP to API 0.16
+        run: |
+          git -C ../runvil-agent apply ../runvil-plugin-mcp/.github/ci-0.16-agent.patch
+          git -C ../mcp-baseline apply ../runvil-plugin-mcp/.github/ci-0.16-baseline-mcp.patch
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
@@ -95,18 +97,18 @@ jobs:
         working-directory: runvil-agent
         run: |
           config=../runvil-plugin-mcp/.github/baseline-agent.toml
-          cargo tree --config "$config" --invert plugin-mcp-client --depth 1
-          cargo tree --config "$config" -i runvil-plugin-sys --depth 0
-          cargo build --config "$config" --bin runvil
+          cargo tree --config "$config" --invert plugin-mcp-client --depth 1 | tr '\\' '/' | grep -F 'mcp-baseline/crates/plugin-mcp-client)'
+          cargo tree --config "$config" -i runvil-plugin-sys --depth 0 | grep -F 'runvil-plugin-sys v0.16.0 '
+          cargo build --locked --config "$config" --bin runvil
           cp target/debug/${{ matrix.binary }} target/debug/baseline-${{ matrix.binary }}
       - name: Link this checkout into the same Agent
         working-directory: runvil-agent
         run: |
           config=../runvil-plugin-mcp/.github/linked-agent.toml
           # Resolve the path patch in the disposable Agent lockfile and show its source.
-          cargo tree --config "$config" --invert plugin-mcp-client --depth 1
-          cargo tree --config "$config" -i runvil-plugin-sys --depth 0
-          cargo build --config "$config" --bin runvil
+          cargo tree --config "$config" --invert plugin-mcp-client --depth 1 | tr '\\' '/' | grep -F 'runvil-plugin-mcp/crates/plugin-mcp-client)'
+          cargo tree --config "$config" -i runvil-plugin-sys --depth 0 | grep -F 'runvil-plugin-sys v0.16.0 '
+          cargo build --locked --config "$config" --bin runvil
       - name: Test stdio, HTTP, model offers, tasks and offline upgrades
         env:
           RUNVIL_TEST_BASELINE_AGENT: ../runvil-agent/target/debug/baseline-${{ matrix.binary }}

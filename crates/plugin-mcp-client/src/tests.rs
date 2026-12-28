@@ -1083,8 +1083,13 @@ for line in sys.stdin:
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn two_hosts_distinct_creds_and_a_b_a_revert_via_plugin_api() {
+#[derive(Default)]
+struct Traffic {
+    submissions: std::sync::Mutex<Vec<Value>>,
+    polls: std::sync::atomic::AtomicUsize,
+}
+
+async fn review_server(traffic: std::sync::Arc<Traffic>) -> (String, tokio::task::JoinHandle<()>) {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1094,6 +1099,7 @@ async fn two_hosts_distinct_creds_and_a_b_a_revert_via_plugin_api() {
             let Ok((socket, _)) = listener.accept().await else {
                 break;
             };
+            let traffic = traffic.clone();
             tokio::spawn(async move {
                 let mut socket = BufReader::new(socket);
                 let mut length = None;
@@ -1125,15 +1131,36 @@ async fn two_hosts_distinct_creds_and_a_b_a_revert_via_plugin_api() {
                 let result = match req["method"].as_str().unwrap_or("") {
                     "server/discover" => json!({
                         "resultType":"complete","supportedVersions":["2026-07-28"],
-                        "capabilities":{"tools":{}},"ttlMs":0,"cacheScope":"private"
+                        "capabilities":{"tools":{},"extensions":{"io.modelcontextprotocol/tasks":{}}},"ttlMs":0,"cacheScope":"private"
                     }),
                     "tools/list" => json!({
                         "resultType":"complete","ttlMs":60000,"cacheScope":"private",
                         "tools":[{"name":if auth.contains("token-b") { "tool_b" } else { "tool_a" },"inputSchema":{"type":"object"}}]
                     }),
-                    "tools/call" => json!({
-                        "content":[{"type":"text","text":if auth.contains("token-b") { "ok_b" } else { "ok_a" }}]
-                    }),
+                    "tools/call" => {
+                        traffic
+                            .submissions
+                            .lock()
+                            .unwrap()
+                            .push(req["params"].clone());
+                        if req["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"]["io.modelcontextprotocol/tasks"].is_object() {
+                            let now = jiff::Timestamp::now().to_string();
+                            json!({"resultType":"task","taskId":"private-id","status":"working",
+                                "createdAt":now,"lastUpdatedAt":now,"ttlMs":60000,"pollIntervalMs":100})
+                        } else {
+                            json!({
+                                "content":[{"type":"text","text":if auth.contains("token-b") { "ok_b" } else { "ok_a" }}]
+                            })
+                        }
+                    }
+                    "tasks/get" => {
+                        traffic
+                            .polls
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let now = jiff::Timestamp::now().to_string();
+                        json!({"taskId":"private-id","status":"completed","createdAt":now,"lastUpdatedAt":now,
+                            "result":{"resultType":"complete","content":[{"type":"text","text":"done"}]}})
+                    }
                     _ => return,
                 };
                 let resp = json!({"jsonrpc":"2.0","id":req["id"],"result":result}).to_string();
@@ -1146,13 +1173,20 @@ async fn two_hosts_distinct_creds_and_a_b_a_revert_via_plugin_api() {
         }
     });
 
+    (url, server)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_hosts_distinct_creds_and_a_b_a_revert_via_plugin_api() {
+    let traffic = std::sync::Arc::new(Traffic::default());
+    let (url, server) = review_server(traffic.clone()).await;
     let cfg_a = mcp_doc(
         json!({"resolvedServers":{"demo":{"url":url,"headers":{"Authorization":"Bearer token-a"}}}}),
     );
     let cfg_b = mcp_doc(
         json!({"resolvedServers":{"demo":{"url":url,"headers":{"Authorization":"Bearer token-b"}}}}),
     );
-    // Exercise the full ABI 0.15 testing Host (load -> attach_with -> begin_run_with -> new_pack_with -> call).
+    // Exercise the testing Host across a credential rotation during review.
     let loaded = runvil_plugin_sdk::testing::load_with::<Mcp>("{}").unwrap();
     let host_a = loaded.attach_with(&cfg_a).unwrap();
     let host_b = loaded.attach_with(&cfg_b).unwrap();
@@ -1168,6 +1202,10 @@ async fn two_hosts_distinct_creds_and_a_b_a_revert_via_plugin_api() {
         .unwrap()
         .with_resources(cfg_b.clone());
     assert!(pack_b.tools().iter().any(|t| t.name == "demo__tool_b"));
+    let mut pending = pack_a1
+        .start("demo__tool_a", "{}")
+        .with_approval(|_| runvil_plugin_sdk::testing::Decision::AllowOnce);
+    assert!(pending.step().unwrap().is_none());
     // Rotate Host A -> B -> A: Host A's old A route is superseded while Host B stays unaffected.
     let run_a2 = host_a.begin_run_with(&cfg_b).unwrap();
     let pack_a2 = run_a2
@@ -1182,12 +1220,148 @@ async fn two_hosts_distinct_creds_and_a_b_a_revert_via_plugin_api() {
         .with_resources(cfg_a.clone());
     assert!(pack_a3.tools().iter().any(|t| t.name == "demo__tool_a"));
     // Host A's old tool_a call is rejected (superseded epoch), while Host B's tool_b still dispatches.
-    assert!(pack_a1.call("demo__tool_a", "{}").unwrap().is_err());
+    assert!(pending.run().unwrap().is_err());
+    assert!(
+        pack_a1
+            .start("demo__tool_a", "{}")
+            .with_approval(|_| panic!("stale route"))
+            .run()
+            .unwrap()
+            .is_err()
+    );
+    assert!(traffic.submissions.lock().unwrap().is_empty());
     let b_res = pack_b.call("demo__tool_b", "{}").unwrap();
     assert!(b_res.is_ok(), "pack_b failed: {b_res:?}");
     let b_out = b_res.unwrap();
     assert!(b_out.text().contains("ok_b"));
     let a3_out = pack_a3.call("demo__tool_a", "{}").unwrap().unwrap();
     assert!(a3_out.text().contains("ok_a"));
+    assert_eq!(traffic.submissions.lock().unwrap().len(), 2);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_new_submissions_request_review() {
+    use runvil_plugin_sdk::{Caller, PermissionRequest, testing::Decision};
+    use std::sync::{Arc, Mutex, atomic::Ordering};
+
+    let traffic = Arc::new(Traffic::default());
+    let (url, server) = review_server(traffic.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let receipts = dir.path().canonicalize().unwrap().join("receipts");
+    let cfg = mcp_doc(json!({"taskDirectory":receipts,
+        "resolvedServers":{"demo":{"url":url,"headers":{"Authorization":"Bearer token-a"}}}}));
+    let loaded = runvil_plugin_sdk::testing::load_with::<Mcp>(&cfg).unwrap();
+    let host = loaded.attach_with(&cfg).unwrap();
+    let run = host.begin_run_with(&cfg).unwrap();
+    let pack = run
+        .new_pack_with("runvil/mcp", &cfg)
+        .unwrap()
+        .with_resources(&cfg);
+    let offline = run
+        .new_pack_with("runvil/mcp", &cfg)
+        .unwrap()
+        .with_resources("{}");
+    assert!(
+        offline
+            .start("demo__tool_a", "{}")
+            .with_approval(|_| panic!("offline"))
+            .run()
+            .unwrap()
+            .is_err()
+    );
+    let mut cancelled = pack
+        .start("demo__tool_a", "{}")
+        .with_approval(|_| Decision::AllowOnce);
+    assert!(cancelled.step().unwrap().is_none());
+    drop(cancelled);
+    // Escaping this JSON for the permission envelope exceeds its byte limit.
+    let large =
+        json!({"text":"\"".repeat(runvil_plugin_sdk::sys::RV_MAX_TOOL_JSON / 3)}).to_string();
+    assert!(
+        pack.start("demo__tool_a", &large)
+            .with_approval(|_| panic!("oversized"))
+            .run()
+            .unwrap()
+            .is_err()
+    );
+    for (tool, args, caller) in [
+        (
+            "structured",
+            r#"{"server":"demo","tool":"tool_a"}"#,
+            Caller::Model,
+        ),
+        (
+            "task",
+            r#"{"server":"demo","tool":"missing"}"#,
+            Caller::Script,
+        ),
+        (
+            "structured",
+            r#"{"server":"demo","tool":"tool_a","arguments":[]}"#,
+            Caller::Script,
+        ),
+    ] {
+        assert!(
+            pack.start(tool, args)
+                .with_caller(caller)
+                .with_approval(|_| panic!("invalid request"))
+                .run()
+                .unwrap()
+                .is_err()
+        );
+    }
+    let arguments = json!({"data":[null,true,{"text":"quote\"\nline"}],"n":42});
+    let lua = json!({"server":"demo","tool":"tool_a","arguments":arguments}).to_string();
+    let questions = Arc::new(Mutex::new(Vec::new()));
+    let mut count = 0;
+    for (tool, args, caller) in [
+        ("demo__tool_a", arguments.to_string(), Caller::Model),
+        ("structured", lua.clone(), Caller::Script),
+        ("task", lua.clone(), Caller::Script),
+        ("start_task", lua, Caller::Script),
+    ] {
+        for decision in [Decision::Deny, Decision::AllowOnce] {
+            let log = questions.clone();
+            let answer = pack
+                .start(tool, &args)
+                .with_caller(caller)
+                .with_approval(move |request| {
+                    log.lock().unwrap().push(request.clone());
+                    decision
+                })
+                .run()
+                .unwrap();
+            assert_eq!(
+                std::mem::take(&mut *questions.lock().unwrap()),
+                [PermissionRequest::new("mcp.call", "demo")
+                    .detail("Tool", "tool_a")
+                    .detail("Arguments", arguments.to_string())]
+            );
+            if matches!(decision, Decision::Deny) {
+                assert!(answer.is_err());
+            } else {
+                count += 1;
+                let out = answer.unwrap();
+                if tool == "start_task" {
+                    let result = pack
+                        .start("resume_task", out.text())
+                        .with_caller(Caller::Script)
+                        .with_approval(|_| panic!("resume must only poll"))
+                        .run()
+                        .unwrap()
+                        .unwrap();
+                    assert!(result.text().contains("done"));
+                }
+                let sent = traffic.submissions.lock().unwrap();
+                assert_eq!(sent[count - 1]["name"], "tool_a");
+                assert_eq!(sent[count - 1]["arguments"], arguments);
+            }
+            assert_eq!(traffic.submissions.lock().unwrap().len(), count);
+        }
+    }
+    assert_eq!(traffic.polls.load(Ordering::SeqCst), 2);
+    assert!(pack.call("demo__tool_a", &large).unwrap().is_ok());
+    assert_eq!(traffic.submissions.lock().unwrap().len(), count + 1);
     server.abort();
 }

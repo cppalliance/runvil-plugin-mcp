@@ -2,15 +2,14 @@
 //! how to decode a tool before dispatch, so text calls keep their original IDs.
 
 use rmcp::model::JsonObject;
-use runvil_plugin_sdk::{ToolError, ToolErrorKind, ToolInfo};
+use runvil_plugin_sdk::{ToolCall, ToolError, ToolErrorKind, ToolInfo};
 use serde::Deserialize;
 use serde_json::json;
 
 use super::{Helper, failed, invalid};
-use crate::catalog::{Access, Route, RunCatalog, unavailable};
-use crate::profile;
+use crate::catalog::{Access, Route, RunCatalog, ToolOperation, unavailable};
 use crate::receipt::Lease;
-use crate::server::{Dispatch, Format, task};
+use crate::server::{Format, task};
 
 pub(super) const NAME: &str = "structured";
 pub(super) const TASK: &str = "task";
@@ -107,45 +106,13 @@ pub(super) fn resolve<'a>(
     Ok((route, request.arguments))
 }
 
-async fn dispatch(
-    access: &Access,
-    route: &Route,
-    tasks: bool,
-    resources: &str,
-) -> Result<Dispatch, ToolError> {
-    let conn_key = route.conn_key.as_ref().ok_or_else(unavailable)?;
-    access
-        .dispatch(
-            crate::catalog::DispatchTarget {
-                namespace: &route.namespace,
-                identity: &route.identity,
-                conn_key,
-                expected_gen: route.conn_gen,
-                expected_epochs: (route.host_epoch, route.run_epoch),
-            },
-            resources,
-            |ready| {
-                (!tasks
-                    || ready
-                        .peer
-                        .peer_info()
-                        .is_some_and(|info| profile::supports_tasks(&info)))
-                    && ready
-                        .catalog
-                        .get(&route.name)
-                        .is_some_and(|info| info.input_schema == route.tool.input_schema)
-            },
-        )
-        .await
-}
-
 pub(super) async fn call(
     access: &Access,
     snapshot: &RunCatalog,
     helper: Helper,
-    args: &str,
-    resources: &str,
+    call: ToolCall<'_>,
 ) -> Result<String, ToolError> {
+    let args = call.arguments();
     let directory = || {
         access
             .servers
@@ -178,7 +145,9 @@ pub(super) async fn call(
             return Err(unavailable());
         }
         return task::resume(
-            dispatch(access, route, true, resources).await?,
+            access
+                .tool_dispatch(route, call, ToolOperation::ResumeTask)
+                .await?,
             lease,
             receipt,
         )
@@ -187,7 +156,8 @@ pub(super) async fn call(
 
     let (route, arguments) = resolve(snapshot, helper.name(), args)?;
     if matches!(helper, Helper::Structured) {
-        return dispatch(access, route, false, resources)
+        return access
+            .tool_dispatch(route, call, ToolOperation::Call(&arguments))
             .await?
             .call(route.name.clone(), arguments, Format::Structured)
             .await;
@@ -205,7 +175,9 @@ pub(super) async fn call(
         None
     };
     task::submit(
-        dispatch(access, route, true, resources).await?,
+        access
+            .tool_dispatch(route, call, ToolOperation::SubmitTask(&arguments))
+            .await?,
         route.name.clone(),
         arguments,
         storage,

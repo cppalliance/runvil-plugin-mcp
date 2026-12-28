@@ -12,7 +12,7 @@ use rmcp::model::{
     ReadResourceRequestParams,
 };
 use rmcp::service::{Peer, RoleClient};
-use runvil_plugin_sdk::{Caller, ToolError, ToolErrorKind, ToolInfo};
+use runvil_plugin_sdk::{Caller, ToolCall, ToolError, ToolErrorKind, ToolInfo};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -414,25 +414,31 @@ fn invalid(message: &'static str) -> ToolError {
     ToolError::new(ToolErrorKind::InvalidArguments, message)
 }
 
-pub(crate) async fn call(
-    access: &Access,
+fn permitted_helper(
     snapshot: &RunCatalog,
     caller: Caller,
     name: &str,
-    args: &str,
-    resources: &str,
-) -> Result<String, ToolError> {
+) -> Result<Helper, ToolError> {
     let helper = Helper::parse(name).ok_or_else(|| invalid("unknown MCP operation"))?;
     if !matches!(caller, Caller::Script) || !snapshot.has_helper(helper.name()) {
         return Err(failed("this MCP operation requires Lua"));
     }
+    Ok(helper)
+}
+
+pub(crate) async fn call(
+    access: &Access,
+    snapshot: &RunCatalog,
+    call: ToolCall<'_>,
+) -> Result<String, ToolError> {
+    let helper = permitted_helper(snapshot, call.caller(), call.tool())?;
     if matches!(
         helper,
         Helper::Structured | Helper::Task | Helper::ResumeTask | Helper::StartTask
     ) {
-        return structured::call(access, snapshot, helper, args, resources).await;
+        return structured::call(access, snapshot, helper, call).await;
     }
-    let (namespace, operation) = Operation::parse(name, args)?;
+    let (namespace, operation) = Operation::parse(call.tool(), call.arguments())?;
     let identity = snapshot
         .targets
         .get(&namespace)
@@ -454,7 +460,7 @@ pub(crate) async fn call(
                 expected_gen: *conn_gen,
                 expected_epochs: (*host_epoch, *run_epoch),
             },
-            resources,
+            call.resources(),
             |ready| {
                 ready.peer.peer_info().is_some_and(|info| {
                     operation.supported(&Capabilities::from(&info.capabilities))
@@ -471,8 +477,8 @@ pub(crate) async fn call(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn all_script_helpers_reject_model_callers() {
+    #[test]
+    fn all_script_helpers_reject_model_callers() {
         let mut catalog = RunCatalog::default();
         catalog
             .insert(
@@ -515,50 +521,10 @@ mod tests {
                 structured::START,
             ]
         );
-        let pool = std::sync::Arc::new(crate::cache::Pool::new(
-            std::sync::Arc::new(crate::cache::RealClock::new()),
-            std::collections::BTreeSet::new(),
-        ));
-        let servers = std::sync::Arc::new(crate::server::Servers::new(
-            std::sync::Arc::clone(&pool),
-            None,
-            None,
-        ));
-        let host_owner = pool.register_owner(None);
-        let run_owner = pool.register_owner(Some(host_owner));
-        let access = Access {
-            run: std::sync::Arc::new(crate::plugin::RunState {
-                owner_id: run_owner,
-                host: std::sync::Arc::new(crate::plugin::HostState {
-                    owner_id: host_owner,
-                    pool: std::sync::Arc::clone(&pool),
-                    servers: std::sync::Arc::clone(&servers),
-                    runtime_init: std::sync::Arc::new(|| {
-                        Err(runvil_plugin_sdk::Refusal::new("unused"))
-                    }),
-                    task_scope: None,
-                    allowed: std::collections::BTreeSet::new(),
-                    inherit_offline: true,
-                }),
-                seq: std::sync::atomic::AtomicU64::new(0),
-            }),
-            pool,
-            servers,
-            allowed: std::collections::BTreeSet::new(),
-            task_scope: None,
-            inherit_offline: true,
-        };
         for helper in Helper::ALL {
-            let error = call(
-                &access,
-                &catalog,
-                Caller::Model,
-                helper.name(),
-                r#"{"server":"demo","tool":"greet"}"#,
-                "{}",
-            )
-            .await
-            .unwrap_err();
+            let error = permitted_helper(&catalog, Caller::Model, helper.name())
+                .err()
+                .unwrap();
             assert_eq!(error.kind(), ToolErrorKind::Backend);
             assert_eq!(error.message(), "this MCP operation requires Lua");
         }

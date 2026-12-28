@@ -339,6 +339,10 @@ impl Drop for Lease {
         if self.reservation.is_some() {
             let _ = self.remove();
         }
+        // A concurrent fork can keep the open file description alive until
+        // exec. Release the lock when the lease ends, even in that gap.
+        #[cfg(unix)]
+        let _ = self.file.unlock();
     }
 }
 
@@ -407,6 +411,9 @@ mod tests {
         lease.save(&pending()).unwrap();
         assert!(lease.save(&pending()).is_err());
         assert!(Lease::open(&dir, &reference).is_err());
+        // Model the descriptor inherited by a child before exec.
+        #[cfg(unix)]
+        let _inherited = lease.file.try_clone().unwrap();
         drop(lease);
 
         let bytes = fs::read(&path).unwrap();
