@@ -44,7 +44,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: cppalliance/runvil-agent
-          ref: 8ed9315a01bd57d7a5ca73f572d92d883a0b6ed3
+          ref: 1fcca6bc34509bc85dba07e8f4ec50be15b3ab1b
           path: runvil-agent
           persist-credentials: false
       - name: Check out the historical MCP plugin for upgrade replay
@@ -54,9 +54,8 @@ jobs:
           ref: 2d8d34e9025b39b2fec523e061d2c3a6282705ad
           path: mcp-baseline
           persist-credentials: false
-      - name: Pin the disposable Agent and historical MCP to API 0.16
+      - name: Pin the historical MCP to API 0.16
         run: |
-          git -C ../runvil-agent apply ../runvil-plugin-mcp/.github/ci-0.16-agent.patch
           git -C ../mcp-baseline apply ../runvil-plugin-mcp/.github/ci-0.16-baseline-mcp.patch
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
