@@ -44,7 +44,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: cppalliance/runvil-agent
-          ref: 1fcca6bc34509bc85dba07e8f4ec50be15b3ab1b
+          ref: 4768a327b7dfb037425d0ab68d5bf2a594ebeca6
           path: runvil-agent
           persist-credentials: false
       - name: Check out the historical MCP plugin for upgrade replay
