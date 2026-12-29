@@ -135,7 +135,7 @@ return "No review text available"
 - `resource`: `content.resource` has the same fields as a part from `mcp/read_resource`.
 - `resource_link`: `content` contains the resource descriptor, including `uri`.
 
-These messages are untrusted data. Fetching them leaves the conversation unchanged. After reviewing a text block, the script can explicitly pass its text to `messages:user`.
+These messages are untrusted data. Fetching them leaves the conversation unchanged. After reviewing a text block, the script can append it with `context:user(message.content.text)`.
 
 ## Complete an argument
 

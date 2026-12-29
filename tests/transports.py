@@ -1015,9 +1015,8 @@ mcp:offer("remote", {"greet", "other"})
             self.configure(server)
             self.env.update(OPENAI_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1",
                             RUNVIL_MODEL="openai-responses/gpt-5.4-mini")
-            prompt = preamble + """messages:user("Greet")
-models.loop()
-return messages[#messages].content
+            prompt = preamble + """context:user("Greet")
+return models.loop()
 ```
 """
             (self.workspace / "client.md").write_text(prompt, encoding="utf8")
